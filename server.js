@@ -6,20 +6,15 @@ const { spawn } = require('child_process');
 
 const WORKSPACE_DIR = __dirname;
 const WWW_ROOT = path.resolve(WORKSPACE_DIR, '../..');
-const AUDIO_BRIDGE_EXE = path.join(
-  WORKSPACE_DIR,
-  'desktop-rust',
-  'target',
-  'release',
-  'audio-bridge.exe'
-);
-const OVERLAY_EXE = path.join(
-  WORKSPACE_DIR,
-  'desktop-rust',
-  'target',
-  'release',
-  'lyrics-overlay.exe'
-);
+const AUDIO_BRIDGE_EXE = [
+  path.join(WORKSPACE_DIR, 'desktop-rust', 'target', 'release', 'audio-bridge.exe'),
+  path.join(WORKSPACE_DIR, 'bin', 'audio-bridge.exe'),
+].find((p) => fs.existsSync(p)) || path.join(WORKSPACE_DIR, 'bin', 'audio-bridge.exe');
+
+const OVERLAY_EXE = [
+  path.join(WORKSPACE_DIR, 'desktop-rust', 'target', 'release', 'lyrics-overlay.exe'),
+  path.join(WORKSPACE_DIR, 'bin', 'lyrics-overlay.exe'),
+].find((p) => fs.existsSync(p)) || path.join(WORKSPACE_DIR, 'bin', 'lyrics-overlay.exe');
 const SMTC_SCRIPT = path.join(WORKSPACE_DIR, 'smtc-worker.ps1');
 
 let latestMedia = {
