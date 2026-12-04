@@ -73,6 +73,14 @@
   const overlayDofToggle = document.getElementById('overlay-dof-toggle');
   const overlayPrevNextToggle = document.getElementById('overlay-prevnext-toggle');
   const overlayClickThroughToggle = document.getElementById('overlay-clickthrough-toggle');
+  const btnClickThroughHotkey = document.getElementById('btn-clickthrough-hotkey');
+  const clickThroughHotkeyHint = document.getElementById('clickthrough-hotkey-hint');
+  let clickThroughHotkey = localStorage.getItem('cobra_clickthrough_hotkey_v1') || 'Alt+T';
+  const syncClickThroughHotkeyUi = () => {
+    if (btnClickThroughHotkey) btnClickThroughHotkey.textContent = clickThroughHotkey;
+    if (clickThroughHotkeyHint) clickThroughHotkeyHint.textContent = clickThroughHotkey;
+  };
+  syncClickThroughHotkeyUi();
   const overlayBgToggle = document.getElementById('overlay-bg-toggle');
   const overlayOutlineToggle = document.getElementById('overlay-outline-toggle');
   const overlayShadowToggle = document.getElementById('overlay-shadow-toggle');
@@ -1086,6 +1094,7 @@
       lyricsStyle: overlayStyleSelect ? overlayStyleSelect.value : 'cinema',
       animStyle: overlayAnimSelect ? overlayAnimSelect.value : 'cobra',
       clickThrough: overlayClickThroughToggle ? overlayClickThroughToggle.checked : false,
+      clickThroughHotkey,
       showBg: overlayBgToggle ? overlayBgToggle.checked : true,
       glassEffect: overlayGlassToggle ? overlayGlassToggle.checked : true,
       realBlur: overlayRealBlurToggle ? overlayRealBlurToggle.checked : true,
@@ -2749,16 +2758,25 @@
     };
 
     Object.entries(BUILTIN_PRESETS).forEach(([name, cfg]) => addItem(name, cfg, true));
-    if (!userPresets['Default Beta 2']) {
-      addItem('Default Beta 2', DEFAULT_BETA_2_PRESET, true);
-    }
-    Object.entries(userPresets).forEach(([name, cfg]) => addItem(name, cfg, false));
+    addItem('Default Beta 2', DEFAULT_BETA_2_PRESET, true);
+    Object.entries(userPresets).forEach(([name, cfg]) => {
+      if (BUILTIN_PRESETS[name] || name.toLowerCase() === 'default beta 2') return;
+      addItem(name, cfg, false);
+    });
   }
 
   btnPresetSave.addEventListener('click', () => {
     const name = presetNameInput.value.trim();
     if (!name) {
       showPresetFeedback('Masukkan nama preset.');
+      return;
+    }
+    if (
+      Object.keys(BUILTIN_PRESETS).some((k) => k.toLowerCase() === name.toLowerCase()) ||
+      name.toLowerCase() === 'default beta 2' ||
+      name.toLowerCase() === 'default'
+    ) {
+      showPresetFeedback('Nama preset bawaan terkunci. Gunakan nama lain.');
       return;
     }
     const userPresets = getUserPresets();
@@ -2967,6 +2985,36 @@
       });
     }
   });
+  if (btnClickThroughHotkey) {
+    let listeningHotkey = false;
+    btnClickThroughHotkey.addEventListener('click', () => {
+      listeningHotkey = true;
+      btnClickThroughHotkey.textContent = 'Tekan tombol...';
+    });
+    window.addEventListener('keydown', (e) => {
+      if (!listeningHotkey) return;
+      if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        listeningHotkey = false;
+        syncClickThroughHotkeyUi();
+        return;
+      }
+      const parts = [];
+      if (e.ctrlKey) parts.push('Ctrl');
+      if (e.altKey) parts.push('Alt');
+      if (e.shiftKey) parts.push('Shift');
+      const k = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+      parts.push(k);
+      clickThroughHotkey = parts.join('+');
+      localStorage.setItem('cobra_clickthrough_hotkey_v1', clickThroughHotkey);
+      listeningHotkey = false;
+      syncClickThroughHotkeyUi();
+      pushOverlayState(true);
+      saveLastActiveState();
+    }, true);
+  }
   if (btnOverlayResetPos) {
     btnOverlayResetPos.addEventListener('click', () => {
       overlayResetPosToken += 1;
@@ -2989,6 +3037,41 @@
       if (overlayPresetFeedback) overlayPresetFeedback.textContent = '';
     }, 2400);
   }
+
+  const LOCKED_DEFAULT_OVERLAY_CONFIG = Object.freeze({
+    pos: 'top',
+    barWidth: 460,
+    scale: 1.15,
+    opacity: 0.95,
+    lyricsStyle: 'cinema',
+    animStyle: 'cobra',
+    dofBlur: true,
+    showBg: true,
+    glassEffect: true,
+    realBlur: true,
+    blurRadius: 10,
+    barRadius: 16,
+    bgColor: '#0f1014',
+    bgOpacity: 0.68,
+    showOutline: true,
+    outlineColor: '#ffffff',
+    textColor: '#ffffff',
+    activeColor: '#7dd3fc',
+    textShadow: true,
+    shadowStrength: 0.65,
+    textGlow: false,
+    textOutline: false,
+    showSpectrum: true,
+    spectrumStyle: 'pill',
+    spectrumBars: 7,
+    spectrumGain: 1.35,
+    spectrumColor: '#ffffff',
+    lyricsBg: false,
+    lyricsBgOpacity: 0.45,
+    showControls: true,
+    showPrevNext: true,
+    clickThrough: false,
+  });
 
   const DEFAULT_OVERLAY_TEMPLATES = [
     {
@@ -3119,9 +3202,6 @@
     try {
       localStorage.setItem(OVERLAY_PRESETS_STORAGE_KEY, JSON.stringify(list));
     } catch (_) {}
-    finally {
-      isPollingMedia = false;
-    }
   }
 
   function applyOverlayPresetConfig(p) {
@@ -3131,6 +3211,7 @@
     if (p.scale !== undefined) setPair('overlay-scale-slider', 'overlay-scale-num', p.scale);
     if (p.opacity !== undefined) setPair('overlay-opacity-slider', 'overlay-opacity-num', p.opacity);
     if (p.lyricsStyle && overlayStyleSelect) overlayStyleSelect.value = p.lyricsStyle;
+    if (p.animStyle && overlayAnimSelect) overlayAnimSelect.value = p.animStyle;
     if (p.dofBlur !== undefined && overlayDofToggle) overlayDofToggle.checked = p.dofBlur;
     const glowEl = document.getElementById('overlay-glow-toggle');
     const txtOlEl = document.getElementById('overlay-text-outline-toggle');
@@ -3179,6 +3260,24 @@
     if (!overlayCustomPresetList) return;
     const list = loadCustomOverlayPresets();
     overlayCustomPresetList.innerHTML = '';
+
+    // Locked Default Overlay item (cannot be edited, renamed, or deleted)
+    const defaultRow = document.createElement('div');
+    defaultRow.className = 'overlay-custom-preset-item' + (activeOverlayPresetName === 'Default (Cobra)' ? ' active' : '');
+    const defaultApplyBtn = document.createElement('button');
+    defaultApplyBtn.type = 'button';
+    defaultApplyBtn.className = 'overlay-custom-preset-apply';
+    defaultApplyBtn.textContent = '🔒 Default (Cobra) • Bawaan';
+    defaultApplyBtn.title = 'Preset default terkunci (tidak dapat diubah atau dihapus)';
+    defaultApplyBtn.addEventListener('click', () => {
+      activeOverlayPresetName = 'Default (Cobra)';
+      applyOverlayPresetConfig(LOCKED_DEFAULT_OVERLAY_CONFIG);
+      renderCustomOverlayPresets();
+      showOverlayPresetFeedback('Diterapkan: Default (Cobra)');
+    });
+    defaultRow.appendChild(defaultApplyBtn);
+    overlayCustomPresetList.appendChild(defaultRow);
+
     if (list.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'overlay-custom-preset-empty';
@@ -3258,10 +3357,25 @@
     });
   }
 
+  const btnOverlayApplyDefault = document.getElementById('btn-overlay-apply-default');
+  if (btnOverlayApplyDefault) {
+    btnOverlayApplyDefault.addEventListener('click', () => {
+      activeOverlayPresetName = 'Default (Cobra)';
+      overlayResetPosToken += 1;
+      applyOverlayPresetConfig(LOCKED_DEFAULT_OVERLAY_CONFIG);
+      renderCustomOverlayPresets();
+      showOverlayPresetFeedback('Default Overlay diterapkan (Terkunci)');
+    });
+  }
+
   if (btnOverlayPresetSave) {
     btnOverlayPresetSave.addEventListener('click', () => {
       const rawName = overlayPresetNameInput ? overlayPresetNameInput.value.trim() : '';
       const name = (rawName || `Preset ${loadCustomOverlayPresets().length + 1}`).slice(0, 32);
+      if (['default', 'default (cobra)', 'default overlay'].includes(name.toLowerCase())) {
+        showOverlayPresetFeedback('Nama "Default" terkunci. Gunakan nama lain.');
+        return;
+      }
       const list = loadCustomOverlayPresets();
       const cfg = buildOverlayConfigPayload();
       const existingIdx = list.findIndex((x) => x.name.toLowerCase() === name.toLowerCase());

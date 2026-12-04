@@ -105,7 +105,10 @@
       </div>
 
       <div id="lyrics-tab-overlay" class="lyrics-tab-pane hidden">
-        <div class="section-label">Preset Bawaan Overlay</div>
+        <div class="setting-row" style="margin-bottom:8px;">
+          <button id="btn-overlay-apply-default" type="button" class="btn btn-primary btn-sm full-width" title="Kembalikan seluruh tampilan Game Overlay ke pengaturan awal (tidak dapat diubah)">🔒 Default Overlay (Kembali ke Awal)</button>
+        </div>
+        <div class="section-label">Preset Bawaan Overlay (Terkunci)</div>
         <div class="overlay-preset-row">
           <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="liquidGlass">Liquid Glass</button>
           <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="frostedBlur">Frosted Blur</button>
@@ -258,7 +261,11 @@
           <label class="toggle-card"><input id="overlay-prevnext-toggle" type="checkbox" checked><span>Baris Prev/Next</span></label>
           <label class="toggle-card"><input id="overlay-clickthrough-toggle" type="checkbox"><span>Tembus Klik Game</span></label>
         </div>
-        <div class="shortcut-hint-pill">Shortcut: <b>G</b> Toggle Overlay • <b>Alt+O</b> / <b>Ctrl+Shift+L</b> Hide/Show Global</div>
+        <div class="control-row" style="margin-top:8px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <span style="font-size:12px; opacity:0.8;">Shortcut Tembus Klik Game:</span>
+          <button id="btn-clickthrough-hotkey" type="button" class="btn btn-secondary btn-sm" title="Klik lalu tekan kombinasi tombol (mis. Alt+T atau F8)">Alt+T</button>
+        </div>
+        <div class="shortcut-hint-pill">Shortcut: <b>G</b> Toggle Overlay • <b>Alt+O</b> / <b>Ctrl+Shift+L</b> Hide/Show Global • <b id="clickthrough-hotkey-hint">Alt+T</b> Tembus Klik</div>
       </div>
     </div>
 

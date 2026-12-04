@@ -342,8 +342,118 @@ mod backdrop_blur {
 }
 
 #[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinHitRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(target_os = "windows")]
 extern "system" {
     fn GetAsyncKeyState(vKey: i32) -> i16;
+    fn GetCursorPos(lpPoint: *mut WinPoint) -> i32;
+    fn GetWindowRect(hwnd: isize, lpRect: *mut WinHitRect) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn is_cursor_in_bar(hwnd: isize, bar_rect: Rect, ppp: f32) -> bool {
+    if hwnd == 0 {
+        return true;
+    }
+    unsafe {
+        let mut pt = WinPoint { x: 0, y: 0 };
+        let mut wr = WinHitRect { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+            return true;
+        }
+        let pad = 6.0;
+        let l = wr.left as f32 + (bar_rect.min.x - pad) * ppp;
+        let t = wr.top as f32 + (bar_rect.min.y - pad) * ppp;
+        let r = wr.left as f32 + (bar_rect.max.x + pad) * ppp;
+        let b = wr.top as f32 + (bar_rect.max.y + pad) * ppp;
+        let px = pt.x as f32;
+        let py = pt.y as f32;
+        px >= l && px <= r && py >= t && py <= b
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_cursor_in_bar(_hwnd: isize, _bar_rect: Rect, _ppp: f32) -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn parse_vk(token: &str) -> Option<i32> {
+    let t = token.trim().to_ascii_uppercase();
+    if t.len() == 1 {
+        let b = t.as_bytes()[0];
+        if b.is_ascii_alphanumeric() {
+            return Some(b as i32);
+        }
+    }
+    if let Some(num) = t.strip_prefix('F') {
+        if let Ok(n) = num.parse::<i32>() {
+            if (1..=12).contains(&n) {
+                return Some(0x70 + n - 1);
+            }
+        }
+    }
+    match t.as_str() {
+        "SPACE" | " " => Some(0x20),
+        "TAB" => Some(0x09),
+        "INSERT" => Some(0x2D),
+        "DELETE" => Some(0x2E),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_custom_hotkey_down(hotkey: &str) -> bool {
+    let mut need_ctrl = false;
+    let mut need_alt = false;
+    let mut need_shift = false;
+    let mut main_vk: Option<i32> = None;
+    for part in hotkey.split('+') {
+        let p = part.trim().to_ascii_lowercase();
+        match p.as_str() {
+            "ctrl" | "control" => need_ctrl = true,
+            "alt" => need_alt = true,
+            "shift" => need_shift = true,
+            _ => main_vk = parse_vk(part),
+        }
+    }
+    let Some(vk) = main_vk else {
+        return false;
+    };
+    unsafe {
+        let down = |k: i32| (GetAsyncKeyState(k) as u16 & 0x8000) != 0;
+        if need_ctrl != down(0x11) {
+            return false;
+        }
+        if need_alt != down(0x12) {
+            return false;
+        }
+        if need_shift != down(0x10) {
+            return false;
+        }
+        down(vk)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_custom_hotkey_down(_hotkey: &str) -> bool {
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -391,6 +501,7 @@ struct OverlayFeed {
     lyrics_style: String,
     anim_style: String,
     click_through: bool,
+    click_through_hotkey: String,
     show_bg: bool,
     glass_effect: bool,
     real_blur: bool,
@@ -439,6 +550,7 @@ impl Default for OverlayFeed {
             lyrics_style: "cinema".to_string(),
             anim_style: "cobra".to_string(),
             click_through: false,
+            click_through_hotkey: "Alt+T".to_string(),
             show_bg: true,
             glass_effect: true,
             real_blur: true,
@@ -686,6 +798,11 @@ fn fetch_overlay_feed() -> Option<OverlayFeed> {
                 "lyrics_style" => feed.lyrics_style = v.to_string(),
                 "anim_style" => feed.anim_style = v.to_string(),
                 "click_through" => feed.click_through = v == "1",
+                "click_through_hotkey" => {
+                    if !v.is_empty() {
+                        feed.click_through_hotkey = v.to_string();
+                    }
+                }
                 "show_bg" => feed.show_bg = v == "1",
                 "glass_effect" => feed.glass_effect = v == "1",
                 "real_blur" => feed.real_blur = v == "1",
@@ -1077,6 +1194,7 @@ struct LyricsOverlayApp {
     bass_targets: Arc<Mutex<[f32; 12]>>,
     bass_levels: [f32; 12],
     hidden_by_hotkey: Arc<AtomicBool>,
+    bar_hit_rect: Arc<Mutex<Option<(Rect, f32)>>>,
     cover_tex: Option<TextureHandle>,
     loaded_cover_ver: u64,
     backdrop_tex: Option<TextureHandle>,
@@ -1105,6 +1223,7 @@ impl LyricsOverlayApp {
         state: Arc<Mutex<OverlayFeed>>,
         cover_rgba: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
         hidden_by_hotkey: Arc<AtomicBool>,
+        bar_hit_rect: Arc<Mutex<Option<(Rect, f32)>>>,
         bass_targets: Arc<Mutex<[f32; 12]>>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -1115,6 +1234,7 @@ impl LyricsOverlayApp {
             bass_targets,
             bass_levels: [0.0; 12],
             hidden_by_hotkey,
+            bar_hit_rect,
             cover_tex: None,
             loaded_cover_ver: 0,
             backdrop_tex: None,
@@ -1256,18 +1376,21 @@ impl eframe::App for LyricsOverlayApp {
         let mon_size = ctx
             .input(|i| i.viewport().monitor_size)
             .unwrap_or(Vec2::new(1920.0, 1080.0));
-        let win_w = (feed.bar_width + 64.0)
-            .max(700.0 * feed.scale.clamp(0.9, 1.35))
-            .min(mon_size.x - 32.0)
-            .max(480.0);
+        let min_content_w = if feed.show_controls {
+            feed.bar_width + 24.0
+        } else {
+            (420.0 * feed.scale.clamp(0.85, 1.25)).max(360.0)
+        };
+        let win_w = min_content_w.min(mon_size.x - 32.0).max(340.0);
         let est_curr_chars = feed.curr.chars().count() as f32;
-        let est_chars_per_line = ((win_w - 40.0) / (11.5 * feed.scale)).max(16.0);
+        let est_chars_per_line = ((win_w - 36.0) / (11.5 * feed.scale)).max(16.0);
         let est_extra_lines = ((est_curr_chars / est_chars_per_line).ceil() - 1.0).clamp(0.0, 2.0);
         let extra_h = est_extra_lines * (26.0 * feed.scale);
+        let pn_h = if feed.show_prev_next { 44.0 } else { 0.0 };
         let win_h = if feed.show_controls {
-            (204.0 + 36.0 * feed.scale + extra_h).clamp(204.0, 360.0)
+            (132.0 + pn_h + 28.0 * feed.scale + extra_h).clamp(156.0, 340.0)
         } else {
-            (138.0 + 36.0 * feed.scale + extra_h).clamp(138.0, 290.0)
+            (72.0 + pn_h + 28.0 * feed.scale + extra_h).clamp(108.0, 270.0)
         };
         let target_win_size = Vec2::new(win_w, win_h);
 
@@ -1290,7 +1413,9 @@ impl eframe::App for LyricsOverlayApp {
 
         if self.last_click_through != feed.click_through {
             self.last_click_through = feed.click_through;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(feed.click_through));
+            if feed.click_through {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+            }
         }
 
         egui::CentralPanel::default()
@@ -1306,13 +1431,14 @@ impl eframe::App for LyricsOverlayApp {
 
                 // 1. Draggable & Clickable Control Center Pill
                 if feed.show_controls {
-                    let bar_w = feed.bar_width.clamp(320.0, 760.0).min(rect.width() - 20.0);
+                    let bar_w = feed.bar_width.clamp(320.0, 760.0).min(rect.width() - 16.0);
                     let bar_h = 54.0_f32;
                     let bar_rect = Rect::from_center_size(
                         Pos2::new(cx, rect.top() + 33.0),
                         Vec2::new(bar_w, bar_h),
                     );
-                    lyr_top_anchor = bar_rect.bottom() + 16.0;
+                    *self.bar_hit_rect.lock().unwrap() = Some((bar_rect, ctx.pixels_per_point()));
+                    lyr_top_anchor = bar_rect.bottom() + 14.0;
 
                     let bar_rad = Rounding::same(feed.bar_radius.clamp(4.0, 28.0));
                     if feed.show_bg && feed.glass_effect {
@@ -2080,6 +2206,8 @@ fn main() {
     let cover_bg = Arc::clone(&cover_rgba);
     let hidden_flag = Arc::new(AtomicBool::new(false));
     let hidden_bg = Arc::clone(&hidden_flag);
+    let bar_hit_rect = Arc::new(Mutex::new(None::<(Rect, f32)>));
+    let bar_hit_bg = Arc::clone(&bar_hit_rect);
     let bass_targets = Arc::new(Mutex::new([0.0_f32; 12]));
     let bass_bg = Arc::clone(&bass_targets);
 
@@ -2093,7 +2221,7 @@ fn main() {
             .with_always_on_top()
             .with_taskbar(false)
             .with_mouse_passthrough(false)
-            .with_inner_size([720.0, 232.0])
+            .with_inner_size([484.0, 200.0])
             .with_position([300.0, 18.0]),
         ..Default::default()
     };
@@ -2108,6 +2236,9 @@ fn main() {
                 let mut fail_streak = 0u32;
                 let mut last_cov_ver = 0u64;
                 let mut was_hotkey_down = false;
+                let mut was_ct_hotkey_down = false;
+                let mut last_passthrough = false;
+                let mut cached_hwnd: isize = 0;
                 loop {
                     // Global hotkey check (Ctrl+Shift+L or Alt+O)
                     let hk_down = is_toggle_hotkey_down();
@@ -2117,6 +2248,22 @@ fn main() {
                         egui_ctx.request_repaint();
                     }
                     was_hotkey_down = hk_down;
+
+                    // Global hotkey check for click-through toggle
+                    let (ct_hotkey, cur_ct, cur_show_controls) = {
+                        let g = state_bg.lock().unwrap();
+                        (g.click_through_hotkey.clone(), g.click_through, g.show_controls)
+                    };
+                    let ct_down = is_custom_hotkey_down(&ct_hotkey);
+                    if ct_down && !was_ct_hotkey_down {
+                        {
+                            let mut g = state_bg.lock().unwrap();
+                            g.click_through = !g.click_through;
+                        }
+                        send_media_cmd("toggle_clickthrough");
+                        egui_ctx.request_repaint();
+                    }
+                    was_ct_hotkey_down = ct_down;
 
                     let mut is_playing = false;
                     let mut want_spectrum = false;
@@ -2154,6 +2301,24 @@ fn main() {
                     }
 
                     let is_hidden = hidden_bg.load(Ordering::Relaxed);
+                    // Smart selective hit-testing: pass clicks through to the game everywhere outside the control bar
+                    let want_passthrough = if is_hidden || cur_ct || !cur_show_controls {
+                        true
+                    } else {
+                        if cached_hwnd == 0 {
+                            cached_hwnd = backdrop_blur::find_overlay_hwnd();
+                        }
+                        if let Some((bar_rect, ppp)) = *bar_hit_bg.lock().unwrap() {
+                            !is_cursor_in_bar(cached_hwnd, bar_rect, ppp)
+                        } else {
+                            false
+                        }
+                    };
+                    if want_passthrough != last_passthrough {
+                        last_passthrough = want_passthrough;
+                        egui_ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(want_passthrough));
+                    }
+
                     if !is_hidden && want_spectrum {
                         if let Some(bass) = fetch_bass_spectrum(spec_gain, spec_bars) {
                             *bass_bg.lock().unwrap() = bass;
@@ -2176,7 +2341,7 @@ fn main() {
                     thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
-            Ok(Box::new(LyricsOverlayApp::new(cc, state, cover_rgba, hidden_flag, bass_targets)))
+            Ok(Box::new(LyricsOverlayApp::new(cc, state, cover_rgba, hidden_flag, bar_hit_rect, bass_targets)))
         }),
     );
 }

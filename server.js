@@ -77,6 +77,7 @@ let overlayState = {
     lyricsStyle: 'cinema',
     animStyle: 'cobra',
     clickThrough: false,
+    clickThroughHotkey: 'Alt+T',
     showBg: true,
     glassEffect: true,
     realBlur: true,
@@ -1048,6 +1049,9 @@ async function handleRequest(req, res) {
         overlayState.loading = true;
       }
       ok = sendSmtcCommand(cmd);
+    } else if (cmd === 'toggle_clickthrough') {
+      overlayState.config.clickThrough = !overlayState.config.clickThrough;
+      ok = true;
     } else if (cmd === 'seek') {
       const sec = parseFloat(pos);
       if (!Number.isNaN(sec) && sec >= 0) {
@@ -1299,6 +1303,7 @@ async function handleRequest(req, res) {
       `lyrics_style=${cleanLine(cfg.lyricsStyle || 'cinema')}`,
       `anim_style=${cleanLine(cfg.animStyle || 'cobra')}`,
       `click_through=${cfg.clickThrough === true ? 1 : 0}`,
+      `click_through_hotkey=${cleanLine(cfg.clickThroughHotkey || 'Alt+T')}`,
       `show_bg=${cfg.showBg !== false ? 1 : 0}`,
       `glass_effect=${cfg.glassEffect !== false ? 1 : 0}`,
       `real_blur=${cfg.realBlur !== false ? 1 : 0}`,

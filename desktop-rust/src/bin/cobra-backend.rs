@@ -203,6 +203,7 @@ struct OverlayConfig {
     lyrics_style: String,
     anim_style: String,
     click_through: bool,
+    click_through_hotkey: String,
     show_bg: bool,
     glass_effect: bool,
     real_blur: bool,
@@ -241,6 +242,7 @@ impl Default for OverlayConfig {
             lyrics_style: "cinema".into(),
             anim_style: "cobra".into(),
             click_through: false,
+            click_through_hotkey: "Alt+T".into(),
             show_bg: true,
             glass_effect: true,
             real_blur: true,
@@ -1790,6 +1792,10 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                 ov.loading = true;
             }
             ok = send_smtc_command(state, cmd);
+        } else if cmd == "toggle_clickthrough" {
+            let mut ov = state.overlay.lock().unwrap();
+            ov.config.click_through = !ov.config.click_through;
+            ok = true;
         } else if cmd == "seek" {
             if let Ok(sec) = pos.parse::<f64>() {
                 if sec >= 0.0 {
@@ -1969,6 +1975,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             format!("lyrics_style={}", clean_line(&cfg.lyrics_style)),
             format!("anim_style={}", clean_line(&cfg.anim_style)),
             format!("click_through={}", b(cfg.click_through)),
+            format!("click_through_hotkey={}", clean_line(&cfg.click_through_hotkey)),
             format!("show_bg={}", b(cfg.show_bg)),
             format!("glass_effect={}", b(cfg.glass_effect)),
             format!("real_blur={}", b(cfg.real_blur)),
