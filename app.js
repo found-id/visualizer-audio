@@ -2842,10 +2842,125 @@
     }, 2400);
   }
 
+  const DEFAULT_OVERLAY_TEMPLATES = [
+    {
+      name: 'Cobra Liquid Glass',
+      config: {
+        pos: 'top',
+        barWidth: 480,
+        scale: 1.15,
+        opacity: 0.96,
+        lyricsStyle: 'cinema',
+        animStyle: 'cobra',
+        dofBlur: true,
+        textGlow: false,
+        textOutline: false,
+        shadowStrength: 0.65,
+        showBg: true,
+        realBlur: true,
+        blurRadius: 12,
+        barRadius: 20,
+        bgColor: '#101522',
+        bgOpacity: 0.42,
+        showOutline: true,
+        outlineColor: '#ffffff',
+        textColor: '#ffffff',
+        activeColor: '#ffffff',
+        textShadow: true,
+        showSpectrum: true,
+        spectrumStyle: 'pill',
+        spectrumBars: 7,
+        spectrumGain: 1.4,
+        spectrumColor: '#ffffff',
+        lyricsBg: false,
+        lyricsBgOpacity: 0.45,
+        showControls: true,
+        showPrevNext: true,
+        clickThrough: false,
+      },
+    },
+    {
+      name: 'Gaming Minimalis (Anti-Lag)',
+      config: {
+        pos: 'top',
+        barWidth: 440,
+        scale: 1.05,
+        opacity: 0.94,
+        lyricsStyle: 'cinema',
+        animStyle: 'soft',
+        dofBlur: false,
+        textGlow: false,
+        textOutline: true,
+        shadowStrength: 0.6,
+        showBg: false,
+        realBlur: false,
+        blurRadius: 10,
+        barRadius: 16,
+        bgColor: '#0f1014',
+        bgOpacity: 0.0,
+        showOutline: false,
+        outlineColor: '#ffffff',
+        textColor: '#ffffff',
+        activeColor: '#ffffff',
+        textShadow: true,
+        showSpectrum: false,
+        spectrumStyle: 'pill',
+        spectrumBars: 7,
+        spectrumGain: 1.35,
+        spectrumColor: '#ffffff',
+        lyricsBg: false,
+        lyricsBgOpacity: 0.45,
+        showControls: false,
+        showPrevNext: true,
+        clickThrough: true,
+      },
+    },
+    {
+      name: 'Solid Dark Studio',
+      config: {
+        pos: 'top',
+        barWidth: 480,
+        scale: 1.15,
+        opacity: 0.98,
+        lyricsStyle: 'cinema',
+        animStyle: 'cobra',
+        dofBlur: true,
+        textGlow: false,
+        textOutline: false,
+        shadowStrength: 0.65,
+        showBg: true,
+        realBlur: false,
+        blurRadius: 10,
+        barRadius: 16,
+        bgColor: '#0e1016',
+        bgOpacity: 0.96,
+        showOutline: true,
+        outlineColor: '#2a2f3d',
+        textColor: '#ffffff',
+        activeColor: '#ffffff',
+        textShadow: true,
+        showSpectrum: true,
+        spectrumStyle: 'pill',
+        spectrumBars: 7,
+        spectrumGain: 1.35,
+        spectrumColor: '#ffffff',
+        lyricsBg: false,
+        lyricsBgOpacity: 0.45,
+        showControls: true,
+        showPrevNext: true,
+        clickThrough: false,
+      },
+    },
+  ];
+
   function loadCustomOverlayPresets() {
     try {
       const raw = localStorage.getItem(OVERLAY_PRESETS_STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
+      if (raw === null) {
+        localStorage.setItem(OVERLAY_PRESETS_STORAGE_KEY, JSON.stringify(DEFAULT_OVERLAY_TEMPLATES));
+        return DEFAULT_OVERLAY_TEMPLATES.map((x) => ({ ...x, config: { ...x.config } }));
+      }
+      const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed : [];
     } catch (_) {
       return [];
