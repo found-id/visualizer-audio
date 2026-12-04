@@ -2536,142 +2536,6 @@
     }
   }
 
-  const DEFAULT_BETA_2_CONFIG = {
-    vis: {
-      mode: 'spectrum',
-      minFreq: 20,
-      maxFreq: 16000,
-      gain: 1.35,
-      tilt: 0.25,
-      smooth: 0.65,
-      attack: 0.55,
-      release: 0.82,
-      spatial: 0.35,
-      fps: 60,
-      bars: 72,
-      thickness: 0.68,
-      height: 0.72,
-      glow: 14,
-      glowSpread: 1.2,
-      motionBlur: 0.15,
-      shake: 0,
-      beatZoom: false,
-      zoomAmp: 0.04,
-      zoomSmooth: 0.18,
-      zoomThresh: 0.55,
-      wiggle: false,
-      wiggleAmp: 4,
-      wiggleSpeed: 1.2,
-      wiggleRot: 0.6,
-      mirror: false,
-      ruler: false,
-      rulerPos: 'bottom',
-      rulerY: 50,
-      peaks: true,
-      particles: false,
-      rgbBeat: false,
-      canvasTitle: false,
-      cinemaLyrics: true,
-      visLight: false,
-      dpr: 1.5,
-      ecoMode: false,
-      visEnabled: true,
-    },
-    ui: {
-      uiTheme: 'liquid',
-      accent: '#7dd3fc',
-      lyricScale: 1.05,
-      lyricDof: 1.0,
-      lyricWordAnim: true,
-      lyricOffset: 0,
-      mediaScope: 'music',
-      overlayPos: 'top',
-      overlayWidth: 480,
-      overlayScale: 1.15,
-      overlayOpacity: 0.96,
-      overlayBgOpacity: 0.42,
-      overlayBgColor: '#101522',
-      overlayOutlineColor: '#ffffff',
-      overlayTextColor: '#ffffff',
-      overlayActiveColor: '#ffffff',
-      overlayDofBlur: true,
-      overlayLyricsStyle: 'cinema',
-      overlayAnimStyle: 'cobra',
-      overlayShowBg: true,
-      overlayRealBlur: true,
-      overlayBlurRadius: 12,
-      overlayGlassEffect: true,
-      overlayBarRadius: 20,
-      overlayShowOutline: true,
-      overlayTextShadow: true,
-      overlayShadowStrength: 0.65,
-      overlayTextGlow: false,
-      overlayTextOutline: false,
-      overlayShowSpectrum: true,
-      overlaySpectrumStyle: 'pill',
-      overlaySpectrumBars: 7,
-      overlaySpectrumGain: 1.4,
-      overlaySpectrumColor: '#ffffff',
-      overlayLyricsBg: false,
-      overlayLyricsBgOpacity: 0.45,
-      overlayShowControls: true,
-      overlayPrevNext: true,
-      overlayClickThrough: false,
-      lgBlur: 18,
-      lgRefract: 8,
-      lgChroma: 2,
-      lgEdge: 0.35,
-      lgSpecular: 0.35,
-      lgFresnel: 0.4,
-      lgDistort: 0.25,
-      lgRadius: 16,
-      lgZradius: 16,
-      lgOpacity: 0.82,
-      lgSat: 1.35,
-      lgBright: 1.05,
-      lgShadowOp: 0.48,
-      lgShadowSp: 32,
-      lgBevel: 0.4,
-    },
-    bg: {
-      bg: 'solid',
-      bgUrl: '',
-      bgBlur: 0,
-      bgTintColor: '#000000',
-      bgTint: 0.4,
-      bgVignette: 0.35,
-      pulseBright: 0,
-    },
-    color: {
-      theme: 'white',
-      customColor: false,
-      cStart: '#ffffff',
-      cMid: '#d4d4d8',
-      cEnd: '#ffffff',
-      cGlow: '#ffffff',
-    },
-  };
-
-  function applyDefaultBeta2Preset() {
-    const userPresets = getUserPresets();
-    const cfg = userPresets['Deafult Beta 2'] || DEFAULT_BETA_2_CONFIG;
-    applySettings(cfg);
-    setActivePresetName('Deafult Beta 2');
-    saveLastActiveState();
-    pushOverlayState(true);
-    if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
-    renderPresetList();
-  }
-    showPresetFeedback('Default Preset "Deafult Beta 2" diterapkan.');
-  }
-
-  const btnApplyDefaultPreset = document.getElementById('btn-apply-default-preset');
-  if (btnApplyDefaultPreset) {
-    btnApplyDefaultPreset.addEventListener('click', applyDefaultBeta2Preset);
-  }
-
   function renderPresetList() {
     const userPresets = getUserPresets();
     const activeName = getActivePresetName();
@@ -2701,11 +2565,7 @@
         applySettings(cfg);
         setActivePresetName(name);
         saveLastActiveState();
-        if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
-    renderPresetList();
-  }
+        renderPresetList();
         showPresetFeedback(`"${name}" diterapkan.`);
       });
       actions.appendChild(loadBtn);
@@ -2720,11 +2580,7 @@
           saveUserPresets(current);
           setActivePresetName(name);
           saveLastActiveState();
-          if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
-    renderPresetList();
-  }
+          renderPresetList();
           showPresetFeedback(`"${name}" diperbarui.`);
         });
 
@@ -2736,11 +2592,7 @@
           delete current[name];
           saveUserPresets(current);
           if (getActivePresetName() === name) setActivePresetName('');
-          if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
-    renderPresetList();
-  }
+          renderPresetList();
           showPresetFeedback(`"${name}" dihapus.`);
         });
 
@@ -2752,9 +2604,6 @@
     };
 
     Object.entries(BUILTIN_PRESETS).forEach(([name, cfg]) => addItem(name, cfg, true));
-    if (!userPresets['Deafult Beta 2']) {
-      addItem('Deafult Beta 2', DEFAULT_BETA_2_CONFIG, true);
-    }
     Object.entries(userPresets).forEach(([name, cfg]) => addItem(name, cfg, false));
   }
 
@@ -2770,11 +2619,7 @@
     setActivePresetName(name);
     saveLastActiveState();
     presetNameInput.value = '';
-    if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
     renderPresetList();
-  }
     showPresetFeedback(`"${name}" disimpan.`);
   });
 
@@ -2822,11 +2667,7 @@
             setActivePresetName(parsed.activePreset);
           }
           saveLastActiveState();
-          if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
-    renderPresetList();
-  }
+          renderPresetList();
           showPresetFeedback('Preset berhasil dimuat.');
         } catch (err) {
           showPresetFeedback(`File JSON tidak valid: ${err.message}`);
@@ -3630,11 +3471,7 @@
 
   buildSwatches();
   updateGradientPreview();
-  if (!localStorage.getItem(LAST_SESSION_CFG_KEY)) {
-    applyDefaultBeta2Preset();
-  } else {
-    renderPresetList();
-  }
+  renderPresetList();
   updateFreqReadout();
   resizeCanvas();
   drawIdleFrame();
