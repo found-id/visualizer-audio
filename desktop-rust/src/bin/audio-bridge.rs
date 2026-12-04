@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
+use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -132,6 +133,7 @@ fn main() {
         let mut samples = vec![0.0f32; FFT_SIZE];
         let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
         let mut smoothed_freq = vec![0.0f32; OUT_FREQ_BINS];
+        let mut json_scratch = String::with_capacity(12288);
 
         loop {
             let t_now = now_ms();
@@ -203,19 +205,31 @@ fn main() {
                     wave_bytes.push((peak.clamp(0.0, 1.0) * 255.0) as u8);
                 }
 
-                let freq_str: Vec<String> = freq_bytes.iter().map(|v| v.to_string()).collect();
-                let wave_str: Vec<String> = wave_bytes.iter().map(|v| v.to_string()).collect();
                 let escaped_dev = dev.replace('\\', "\\\\").replace('"', "\\\"");
-                let payload = format!(
-                    "{{\"active\":true,\"sampleRate\":{},\"device\":\"{}\",\"freq\":[{}],\"wave\":[{}]}}",
-                    sr,
-                    escaped_dev,
-                    freq_str.join(","),
-                    wave_str.join(",")
+                json_scratch.clear();
+                let _ = write!(
+                    json_scratch,
+                    "{{\"active\":true,\"sampleRate\":{},\"device\":\"{}\",\"freq\":[",
+                    sr, escaped_dev
                 );
+                for (i, &v) in freq_bytes.iter().enumerate() {
+                    if i > 0 {
+                        json_scratch.push(',');
+                    }
+                    let _ = write!(json_scratch, "{}", v);
+                }
+                json_scratch.push_str("],\"wave\":[");
+                for (i, &v) in wave_bytes.iter().enumerate() {
+                    if i > 0 {
+                        json_scratch.push(',');
+                    }
+                    let _ = write!(json_scratch, "{}", v);
+                }
+                json_scratch.push_str("]}");
 
                 if let Ok(mut j) = json_writer.lock() {
-                    *j = payload;
+                    j.clear();
+                    j.push_str(&json_scratch);
                 }
             }
 
@@ -226,13 +240,18 @@ fn main() {
     let listener = TcpListener::bind("127.0.0.1:19848").expect("Failed to bind 127.0.0.1:19848");
     println!("WASAPI Audio Bridge listening on http://127.0.0.1:19848");
 
-    for stream in listener.incoming().flatten() {
+    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..4 {
+        let rx_worker = Arc::clone(&rx);
         let json_reader = Arc::clone(&latest_json);
         let bass_reader = Arc::clone(&latest_bass);
         let full_req_http = Arc::clone(&last_full_req_ms);
         let bass_req_http = Arc::clone(&last_bass_req_ms);
-        thread::spawn(move || {
-            let mut s = stream;
+        thread::spawn(move || loop {
+            let Ok(mut s) = rx_worker.lock().unwrap().recv() else {
+                break;
+            };
             let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
             let mut buf = [0u8; 4096];
             let mut total = 0usize;
@@ -250,7 +269,7 @@ fn main() {
             if buf[..total].starts_with(b"OPTIONS ") {
                 let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
                 let _ = s.write_all(resp.as_bytes());
-                return;
+                continue;
             }
             if buf[..total].starts_with(b"GET /bass") {
                 bass_req_http.store(now_ms(), Ordering::Relaxed);
@@ -263,7 +282,7 @@ fn main() {
                 );
                 let _ = s.write_all(resp.as_bytes());
                 let _ = s.flush();
-                return;
+                continue;
             }
             full_req_http.store(now_ms(), Ordering::Relaxed);
             let body = json_reader.lock().unwrap().clone();
@@ -275,5 +294,9 @@ fn main() {
             let _ = s.write_all(resp.as_bytes());
             let _ = s.flush();
         });
+    }
+
+    for stream in listener.incoming().flatten() {
+        let _ = tx.send(stream);
     }
 }

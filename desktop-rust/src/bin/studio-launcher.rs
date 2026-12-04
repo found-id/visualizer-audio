@@ -60,10 +60,21 @@ mod win_focus {
         }
         false
     }
+
+    pub fn has_studio_window() -> bool {
+        let mut found: Hwnd = 0;
+        unsafe {
+            EnumWindows(enum_cb, (&mut found as *mut Hwnd) as isize);
+        }
+        found != 0
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod win_focus {
+    pub fn has_studio_window() -> bool {
+        false
+    }
     pub fn focus_existing_studio() -> bool {
         false
     }
@@ -150,18 +161,35 @@ fn ensure_translate_disabled(profile_dir: &Path) {
     }
 }
 
+fn find_backend_exe(root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        root.join("desktop-rust").join("target").join("release").join("cobra-backend.exe"),
+        root.join("bin").join("cobra-backend.exe"),
+        root.join("cobra-backend.exe"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
 fn spawn_bridge(root: &Path) -> Option<Child> {
     if is_port_ready(19847) && is_port_ready(19848) {
         return None;
     }
     let child = if !is_port_ready(19847) {
-        let node = find_node_exe();
-        Command::new(node)
-            .arg(root.join("server.js"))
-            .current_dir(root)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok()
+        if let Some(backend_exe) = find_backend_exe(root) {
+            Command::new(backend_exe)
+                .current_dir(root)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .ok()
+        } else {
+            let node = find_node_exe();
+            Command::new(node)
+                .arg(root.join("server.js"))
+                .current_dir(root)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .ok()
+        }
     } else {
         None
     };
@@ -177,13 +205,14 @@ fn spawn_bridge(root: &Path) -> Option<Child> {
 }
 
 fn main() {
-    if win_focus::focus_existing_studio() {
-        return;
-    }
-
     let Some(root) = find_project_root() else {
         return;
     };
+
+    if win_focus::focus_existing_studio() {
+        let _ = spawn_bridge(&root);
+        return;
+    }
 
     let spawned_bridge = spawn_bridge(&root);
     let Some(browser) = find_webview_browser() else {
@@ -208,6 +237,18 @@ fn main() {
         .spawn()
     {
         let _ = child.wait();
+    }
+
+    // Edge/Chrome may hand off the --app window to an existing browser process and exit immediately.
+    // Wait up to 6s for the "Cobra Audio" window to appear, then keep backend alive while it stays open.
+    if spawned_bridge.is_some() {
+        let appear_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < appear_deadline && !win_focus::has_studio_window() {
+            thread::sleep(Duration::from_millis(250));
+        }
+        while win_focus::has_studio_window() {
+            thread::sleep(Duration::from_millis(800));
+        }
     }
 
     // Keep bridge & overlay running smoothly if user closed Cobra Studio while overlay is active

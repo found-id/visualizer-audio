@@ -600,7 +600,6 @@
   function setStatus(active, label) {
     statusDot.classList.toggle('active', active);
     statusText.textContent = label;
-    btnStop.classList.toggle('hidden', !active);
     if (active) emptyState.classList.add('hidden');
   }
 
@@ -649,16 +648,21 @@
   }
 
   // --- AUTO WASAPI LOOPBACK BRIDGE ---
-  async function probeAudioEndpoint() {
+  async function probeAudioEndpoint(retries = 1) {
     const endpoints = [`${BRIDGE_AUDIO_URL}/audio`, `${BRIDGE_MEDIA_URL}/api/audio`];
-    for (const url of endpoints) {
-      try {
-        const res = await fetch(url, { cache: 'no-store' });
-        if (res && res.ok) {
-          const data = await res.json();
-          if (data && data.active) return { url, data };
-        }
-      } catch (_) {}
+    for (let attempt = 0; attempt < retries; attempt++) {
+      for (const url of endpoints) {
+        try {
+          const res = await fetch(url, { cache: 'no-store' });
+          if (res && res.ok) {
+            const data = await res.json();
+            if (data && data.active) return { url, data };
+          }
+        } catch (_) {}
+      }
+      if (attempt + 1 < retries) {
+        await new Promise((r) => setTimeout(r, 320));
+      }
     }
     return null;
   }
@@ -666,11 +670,11 @@
   async function startAutoBridge(silentOnFail = false) {
     clearError();
     try {
-      let found = await probeAudioEndpoint();
+      let found = await probeAudioEndpoint(silentOnFail ? 2 : 4);
       if (!found && window.location.port !== '19847') {
         await fetch('media-bridge.php', { cache: 'no-store' }).catch(() => null);
         await new Promise((r) => setTimeout(r, 700));
-        found = await probeAudioEndpoint();
+        found = await probeAudioEndpoint(3);
       }
 
       if (!found) {
@@ -1034,6 +1038,9 @@
         coverBgImage = null;
       }
     } catch (_) {}
+    finally {
+      isPollingMedia = false;
+    }
   }
 
   function setPlayPauseIcon(isPlaying) {
@@ -1063,6 +1070,9 @@
         setTimeout(pollMediaSession, 750);
       }
     } catch (_) {}
+    finally {
+      isPollingMedia = false;
+    }
   }
 
   function buildOverlayConfigPayload() {
@@ -1189,12 +1199,7 @@
           ? 'Mode Fokus Game Overlay • Visualizer dijeda agar ringan & bebas lag'
           : 'Visualizer Dimatikan • Mode Hemat CPU & GPU'
       );
-      if (appHibernated) {
-        if (liteTickerId) {
-          clearInterval(liteTickerId);
-          liteTickerId = null;
-        }
-      } else if (!liteTickerId && audioSourceMode !== 'none') {
+      if (!liteTickerId && audioSourceMode !== 'none') {
         liteTickerId = setInterval(() => {
           if (isVisualizerActive() || appHibernated) {
             clearInterval(liteTickerId);
@@ -1238,6 +1243,9 @@
         showPresetFeedback('Overlay binary sedang disiapkan atau belum tersedia.');
       }
     } catch (_) {}
+    finally {
+      isPollingMedia = false;
+    }
   }
 
   function syncMediaScopeOptions(sessions, currentScope) {
@@ -1270,8 +1278,10 @@
     mediaScopeSelect.value = prevVal;
   }
 
+  let isPollingMedia = false;
   async function pollMediaSession() {
-    if (appHibernated) return;
+    if (appHibernated || isPollingMedia) return;
+    isPollingMedia = true;
     try {
       const res = await fetch(`${BRIDGE_MEDIA_URL}/api/media`, { cache: 'no-store' });
       if (!res.ok) return;
@@ -1340,6 +1350,9 @@
         }
       }
     } catch (_) {}
+    finally {
+      isPollingMedia = false;
+    }
   }
 
   function updateLiveTimelineAndLyrics() {
@@ -3106,6 +3119,9 @@
     try {
       localStorage.setItem(OVERLAY_PRESETS_STORAGE_KEY, JSON.stringify(list));
     } catch (_) {}
+    finally {
+      isPollingMedia = false;
+    }
   }
 
   function applyOverlayPresetConfig(p) {
@@ -3485,7 +3501,8 @@
     if (
       audioSourceMode !== 'none' &&
       studioPanel.classList.contains('hidden') &&
-      lyricsPanel.classList.contains('hidden')
+      lyricsPanel.classList.contains('hidden') &&
+      emptyState.classList.contains('hidden')
     ) {
       idleTimer = setTimeout(() => hud.classList.add('hud-hidden'), 4000);
     }
@@ -3519,7 +3536,10 @@
   btnSrcBrowser.addEventListener('click', startSystemAudio);
   btnStartMic.addEventListener('click', () => startMicOrStereoMix());
   btnSrcMic.addEventListener('click', () => startMicOrStereoMix());
-  btnStop.addEventListener('click', () => stopAudioCapture(true));
+  btnStop.addEventListener('click', () => {
+    emptyState.classList.toggle('hidden');
+    scheduleHudAutoHide();
+  });
 
   btnTogglePanel.addEventListener('click', toggleStudioPanel);
   btnClosePanel.addEventListener('click', () => studioPanel.classList.add('hidden'));
@@ -3542,6 +3562,11 @@
 
   deviceSelect.addEventListener('change', (e) => {
     if (e.target.value) startMicOrStereoMix(e.target.value);
+  });
+
+  document.addEventListener('fullscreenchange', () => {
+    resizeCanvas();
+    scheduleHudAutoHide();
   });
 
   window.addEventListener('resize', () => {

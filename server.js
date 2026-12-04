@@ -39,7 +39,18 @@ let lastStudioHeartbeatAt = Date.now();
 let mediaScope = 'music';
 let latestSessions = [];
 const lyricsCache = new Map();
+const LYRICS_CACHE_MAX = 100;
 const inFlightLyrics = new Map();
+let cachedOverlayCover = { version: -1, buf: null };
+
+function setLyricsCache(key, value) {
+  if (lyricsCache.has(key)) lyricsCache.delete(key);
+  lyricsCache.set(key, value);
+  if (lyricsCache.size > LYRICS_CACHE_MAX) {
+    const oldestKey = lyricsCache.keys().next().value;
+    if (oldestKey !== undefined) lyricsCache.delete(oldestKey);
+  }
+}
 
 // Live state for standalone transparent game lyrics overlay
 let overlayState = {
@@ -755,7 +766,7 @@ async function findBestLyrics(title, artist, duration, forceFresh = false, album
 
     if (all.length === 0) {
       const empty = { found: false, candidates: [] };
-      lyricsCache.set(cacheKey, empty);
+      setLyricsCache(cacheKey, empty);
       return empty;
     }
 
@@ -781,7 +792,7 @@ async function findBestLyrics(title, artist, duration, forceFresh = false, album
       plainLyrics: best.plainLyrics || '',
       candidates: topCandidates,
     };
-    lyricsCache.set(cacheKey, output);
+    setLyricsCache(cacheKey, output);
     return output;
   })().finally(() => {
     inFlightLyrics.delete(cacheKey);
@@ -931,23 +942,47 @@ async function handleRequest(req, res) {
     return;
   }
 
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = decodeURIComponent(parsedUrl.pathname);
+  let parsedUrl;
+  let pathname;
+  try {
+    parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    pathname = decodeURIComponent(parsedUrl.pathname);
+  } catch (_) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end('Bad Request');
+    return;
+  }
 
   if (pathname.endsWith('/api/audio')) {
     lastStudioHeartbeatAt = Date.now();
-    const proxyReq = http.get('http://127.0.0.1:19848/audio', { timeout: 600 }, (pRes) => {
-      let body = '';
-      pRes.on('data', (c) => (body += c));
-      pRes.on('end', () => {
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        res.end(body);
+    const wasHibernated = audioBridgeHibernated;
+    wakeAudioBridgeIfNeeded();
+
+    const fetchAudioBridge = (attemptsLeft) => {
+      const proxyReq = http.get('http://127.0.0.1:19848/audio', { timeout: 600 }, (pRes) => {
+        let body = '';
+        pRes.on('data', (c) => (body += c));
+        pRes.on('end', () => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(body);
+        });
       });
-    });
-    proxyReq.on('error', () => {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end('{"active":false}');
-    });
+      proxyReq.on('timeout', () => {
+        proxyReq.destroy();
+      });
+      proxyReq.on('error', () => {
+        if (res.writableEnded) return;
+        if (attemptsLeft > 0) {
+          setTimeout(() => fetchAudioBridge(attemptsLeft - 1), 180);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"active":false}');
+      });
+    };
+
+    fetchAudioBridge(wasHibernated ? 4 : 1);
     return;
   }
 
@@ -1048,6 +1083,9 @@ async function handleRequest(req, res) {
     let running = isOverlayRunning();
     if (action === 'on' || (action === 'toggle' && !running)) {
       running = startOverlayProcess();
+      if (running && overlayState.config.showSpectrum === true) {
+        wakeAudioBridgeIfNeeded();
+      }
     } else if (action === 'off' || (action === 'toggle' && running)) {
       stopOverlayProcess();
       running = false;
@@ -1066,8 +1104,25 @@ async function handleRequest(req, res) {
   if (pathname.endsWith('/api/overlay-state')) {
     if (req.method === 'POST') {
       let body = '';
-      req.on('data', (c) => (body += c));
+      let aborted = false;
+      req.on('data', (c) => {
+        if (aborted) return;
+        body += c;
+        if (body.length > 262144) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
+          req.destroy();
+        }
+      });
+      req.on('error', () => {
+        if (!res.writableEnded) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false }));
+        }
+      });
       req.on('end', () => {
+        if (aborted || res.writableEnded) return;
         try {
           const p = JSON.parse(body || '{}');
           if (p.config && typeof p.config === 'object') {
@@ -1109,10 +1164,21 @@ async function handleRequest(req, res) {
   }
 
   if (pathname.endsWith('/api/overlay-cover')) {
-    const rgbaPath = path.join(WORKSPACE_DIR, '.overlay-cover.rgba');
-    if (latestMedia.cover && fs.existsSync(rgbaPath)) {
+    const covVer = latestMedia.coverVersion || 0;
+    if (latestMedia.cover && covVer > 0) {
+      if (cachedOverlayCover.version === covVer && cachedOverlayCover.buf) {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': cachedOverlayCover.buf.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(cachedOverlayCover.buf);
+        return;
+      }
+      const rgbaPath = path.join(WORKSPACE_DIR, '.overlay-cover.rgba');
       try {
-        const buf = fs.readFileSync(rgbaPath);
+        const buf = await fs.promises.readFile(rgbaPath);
+        cachedOverlayCover = { version: covVer, buf };
         res.writeHead(200, {
           'Content-Type': 'application/octet-stream',
           'Content-Length': buf.length,
@@ -1268,9 +1334,22 @@ async function handleRequest(req, res) {
   const firstRoot = isPort80 ? WWW_ROOT : WORKSPACE_DIR;
   const secondRoot = isPort80 ? WORKSPACE_DIR : WWW_ROOT;
 
-  let filePath = path.join(firstRoot, pathname);
-  if (!fs.existsSync(filePath)) {
-    filePath = path.join(secondRoot, pathname);
+  const resolveSafe = (root, reqPath) => {
+    const rel = reqPath.replace(/^\/+/, '');
+    const candidate = path.resolve(root, rel);
+    const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
+    if (candidate !== root && !candidate.startsWith(rootWithSep)) return null;
+    return candidate;
+  };
+
+  let filePath = resolveSafe(firstRoot, pathname);
+  if (!filePath || !fs.existsSync(filePath)) {
+    filePath = resolveSafe(secondRoot, pathname);
+  }
+  if (!filePath) {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    res.end('Forbidden');
+    return;
   }
   if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
     const candidate = path.join(filePath, 'index.html');
