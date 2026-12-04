@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cobra Audio</title>
   <link rel="icon" type="image/png" href="assets/icon.png">
+  <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,900&display=swap">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -104,11 +105,26 @@
       </div>
 
       <div id="lyrics-tab-overlay" class="lyrics-tab-pane hidden">
+        <div class="section-label">Preset Bawaan Overlay</div>
         <div class="overlay-preset-row">
-          <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="cinema">Cinema DOF</button>
-          <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="glass">Dark Glass</button>
+          <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="liquidGlass">Liquid Glass</button>
+          <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="frostedBlur">Frosted Blur</button>
+          <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="solidDark">Solid Dark</button>
+          <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="solidLight">Solid Light</button>
           <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="clean">Transparan</button>
           <button type="button" class="btn btn-secondary btn-sm overlay-style-preset" data-ov-preset="minimal">Minimal</button>
+        </div>
+
+        <div class="overlay-crud-box">
+          <div class="overlay-crud-head">
+            <span class="section-label" style="margin:0;">Preset Overlay Saya</span>
+            <span id="overlay-preset-feedback" class="overlay-preset-feedback"></span>
+          </div>
+          <div class="overlay-crud-save-row">
+            <input id="overlay-preset-name-input" class="text-input" type="text" placeholder="Nama preset baru / timpa...">
+            <button id="btn-overlay-preset-save" type="button" class="btn btn-primary btn-sm">Simpan</button>
+          </div>
+          <div id="overlay-custom-preset-list" class="overlay-custom-preset-list"></div>
         </div>
         <div class="setting-row">
           <div class="setting-head">
@@ -129,6 +145,16 @@
             <select id="overlay-style-select" class="select-input compact-select">
               <option value="cinema" selected>Cinema White (DOF)</option>
               <option value="karaoke">Karaoke Accent</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-anim-select">Animasi Lirik Overlay</label>
+            <select id="overlay-anim-select" class="select-input compact-select">
+              <option value="cobra" selected>Cobra In-App (Bounce)</option>
+              <option value="soft">Soft Fade</option>
+              <option value="none">Tanpa Animasi</option>
             </select>
           </div>
         </div>
@@ -167,20 +193,68 @@
           </div>
           <input id="overlay-shadow-strength-slider" type="range" min="0.0" max="1.0" step="0.05" value="0.65">
         </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-blur-radius-slider">Intensitas Real Blur (px)</label>
+            <input id="overlay-blur-radius-num" class="num-input" type="number" min="2" max="24" step="1" value="10">
+          </div>
+          <input id="overlay-blur-radius-slider" type="range" min="2" max="24" step="1" value="10">
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-radius-slider">Radius Sudut Bar (px)</label>
+            <input id="overlay-radius-num" class="num-input" type="number" min="4" max="28" step="1" value="16">
+          </div>
+          <input id="overlay-radius-slider" type="range" min="4" max="28" step="1" value="16">
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-spectrum-style-select">Style Spectrum (5 Bar Bass)</label>
+            <select id="overlay-spectrum-style-select" class="select-input compact-select">
+              <option value="pill" selected>Symmetrical Pill</option>
+              <option value="bars">Classic Bars</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-spectrum-bars-slider">Jumlah Batang Spectrum</label>
+            <input id="overlay-spectrum-bars-num" class="num-input" type="number" min="3" max="12" step="1" value="7">
+          </div>
+          <input id="overlay-spectrum-bars-slider" type="range" min="3" max="12" step="1" value="7">
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-spectrum-gain-slider">Sensitivitas Spectrum</label>
+            <input id="overlay-spectrum-gain-num" class="num-input" type="number" min="0.5" max="3.0" step="0.05" value="1.35">
+          </div>
+          <input id="overlay-spectrum-gain-slider" type="range" min="0.5" max="3.0" step="0.05" value="1.35">
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-lyrics-bg-opacity-slider">Opasitas BG Lirik</label>
+            <input id="overlay-lyrics-bg-opacity-num" class="num-input" type="number" min="0.0" max="1.0" step="0.05" value="0.45">
+          </div>
+          <input id="overlay-lyrics-bg-opacity-slider" type="range" min="0.0" max="1.0" step="0.05" value="0.45">
+        </div>
         <div class="overlay-color-grid">
           <label class="overlay-color-chip"><span>BG</span><input id="overlay-bg-color" type="color" value="#0f1014"></label>
           <label class="overlay-color-chip"><span>Outline</span><input id="overlay-outline-color" type="color" value="#ffffff"></label>
           <label class="overlay-color-chip"><span>Teks</span><input id="overlay-text-color" type="color" value="#ffffff"></label>
           <label class="overlay-color-chip"><span>Aktif</span><input id="overlay-active-color" type="color" value="#7dd3fc"></label>
+          <label class="overlay-color-chip"><span>Bass</span><input id="overlay-spectrum-color" type="color" value="#ffffff"></label>
         </div>
         <div class="toggle-grid">
-          <label class="toggle-card"><input id="overlay-dof-toggle" type="checkbox" checked><span>DOF Blur Lirik</span></label>
-          <label class="toggle-card"><input id="overlay-glow-toggle" type="checkbox"><span>Glow Teks</span></label>
-          <label class="toggle-card"><input id="overlay-text-outline-toggle" type="checkbox"><span>Outline Teks</span></label>
-          <label class="toggle-card"><input id="overlay-shadow-toggle" type="checkbox" checked><span>Shadow Teks</span></label>
+          <label class="toggle-card" title="Memburamkan layar di belakang bar (saat aktif, overlay disembunyikan dari screenshot)"><input id="overlay-real-blur-toggle" type="checkbox" checked><span>Background Blur</span></label>
+          <label class="toggle-card"><input id="overlay-lyrics-bg-toggle" type="checkbox"><span>BG Blur Lirik</span></label>
           <label class="toggle-card"><input id="overlay-bg-toggle" type="checkbox" checked><span>Background Bar</span></label>
-          <label class="toggle-card"><input id="overlay-outline-toggle" type="checkbox" checked><span>Outline Bar</span></label>
-          <label class="toggle-card"><input id="overlay-controls-toggle" type="checkbox" checked><span>Control Bar</span></label>
+          <label class="toggle-card"><input id="overlay-outline-toggle" type="checkbox" checked><span>Border Bar</span></label>
+          <label class="toggle-card"><input id="overlay-spectrum-toggle" type="checkbox" checked><span>Bass Spectrum</span></label>
+          <label class="toggle-card"><input id="overlay-dof-toggle" type="checkbox" checked><span>DOF Blur Lirik</span></label>
+          <label class="toggle-card"><input id="overlay-shadow-toggle" type="checkbox" checked><span>Shadow Lirik</span></label>
+          <label class="toggle-card"><input id="overlay-text-outline-toggle" type="checkbox"><span>Outline Lirik</span></label>
+          <label class="toggle-card"><input id="overlay-glow-toggle" type="checkbox"><span>Glow Lirik</span></label>
+          <label class="toggle-card"><input id="overlay-controls-toggle" type="checkbox" checked><span>Tampilkan Bar</span></label>
           <label class="toggle-card"><input id="overlay-prevnext-toggle" type="checkbox" checked><span>Baris Prev/Next</span></label>
           <label class="toggle-card"><input id="overlay-clickthrough-toggle" type="checkbox"><span>Tembus Klik Game</span></label>
         </div>

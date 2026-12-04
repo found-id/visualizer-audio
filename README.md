@@ -167,6 +167,19 @@ Jika ingin menjalankan dalam mode development atau via browser:
 
 ---
 
+## 🎮 Panduan Menggunakan Game Lyrics Overlay
+
+1. **Aktifkan Overlay**: Tekan tombol **`G`** atau klik tombol **`Overlay (G)`** di HUD bawah / panel Lirik.
+2. **Geser Posisi**: Drag bagian kiri/tengah control bar overlay untuk memindahkan posisi secara bebas.
+3. **Hide/Show Global (Saat Main Game)**: Tekan **`Alt + O`** atau **`Ctrl + Shift + L`** kapan saja tanpa keluar dari game.
+4. **Kustomisasi & Preset**:
+   - Buka panel Lirik (**`L`**) → klik ikon **⚙** → pilih tab **Game Overlay**.
+   - Pilih preset bawaan (**Liquid Glass**, **Frosted Blur**, **Solid Dark**, **Solid Light**, **Transparan**, **Minimal**) atau simpan preset kustom Anda sendiri.
+   - Atur **Real Backdrop Blur**, **BG Blur Lirik**, **Spectrum (3–12 Bar)**, **Lebar Bar**, **Font Satoshi + CJK**, dan **Animasi Cobra In-App**.
+   - *(Catatan: Saat `Background Blur` aktif, Windows menyembunyikan overlay dari screenshot/OBS agar tidak menangkap dirinya sendiri. Matikan `Background Blur` atau pakai `Solid Dark`/`Solid Light` jika ingin merekam/screenshot overlay.)*
+
+---
+
 ## ⌨️ Shortcut Keyboard
 
 | Tombol | Fungsi |

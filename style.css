@@ -305,6 +305,7 @@ body {
 
 /* Cinema Synchronized Lyrics Overlay */
 .lyrics-cinema {
+  font-family: "Satoshi", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   position: fixed;
   left: 50%;
   bottom: 92px;
@@ -370,6 +371,7 @@ body {
 
 /* Scrollable Lyrics Panel (Left Side) */
 .lyrics-panel {
+  font-family: "Satoshi", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   position: fixed;
   top: 14px;
   left: 14px;
@@ -444,7 +446,7 @@ body {
 
 .overlay-preset-row {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 5px;
   margin-bottom: 4px;
 }
@@ -453,6 +455,96 @@ body {
   padding: 5px 6px;
   font-size: 11px;
   white-space: nowrap;
+}
+
+.overlay-crud-box {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.overlay-crud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.overlay-preset-feedback {
+  font-size: 10.5px;
+  color: var(--ui-accent);
+  min-height: 14px;
+}
+
+.overlay-crud-save-row {
+  display: flex;
+  gap: 6px;
+}
+
+.overlay-crud-save-row .text-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+.overlay-custom-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.overlay-custom-preset-empty {
+  font-size: 11px;
+  color: var(--ui-text-muted);
+  text-align: center;
+  padding: 4px 0;
+}
+
+.overlay-custom-preset-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  padding: 3px 5px;
+}
+
+.overlay-custom-preset-item.active {
+  border-color: var(--ui-accent);
+  background: rgba(125, 211, 252, 0.10);
+}
+
+.overlay-custom-preset-apply {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--ui-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 4px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overlay-custom-preset-apply:hover {
+  color: #ffffff;
+}
+
+.overlay-custom-preset-item .icon-btn {
+  padding: 2px 5px;
+  font-size: 11px;
 }
 
 .overlay-color-grid {

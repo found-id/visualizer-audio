@@ -2,8 +2,10 @@ use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -12,6 +14,13 @@ use rustfft::{num_complex::Complex, FftPlanner};
 const FFT_SIZE: usize = 8192;
 const OUT_FREQ_BINS: usize = 2048;
 const OUT_WAVE_BINS: usize = 256;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 struct AudioBuffer {
     ring: VecDeque<f32>,
@@ -103,10 +112,16 @@ fn main() {
     };
     _stream.play().unwrap();
 
-    // Background DSP worker computing FFT at ~60Hz
+    // Background DSP worker computing FFT at ~60Hz (auto-hibernates when idle!)
     let dsp_shared = Arc::clone(&shared);
     let latest_json = Arc::new(Mutex::new(String::from("{\"active\":true}")));
     let json_writer = Arc::clone(&latest_json);
+    let latest_bass = Arc::new(Mutex::new([0u8; 5]));
+    let bass_writer = Arc::clone(&latest_bass);
+    let last_full_req_ms = Arc::new(AtomicU64::new(now_ms()));
+    let last_bass_req_ms = Arc::new(AtomicU64::new(0));
+    let full_req_dsp = Arc::clone(&last_full_req_ms);
+    let bass_req_dsp = Arc::clone(&last_bass_req_ms);
 
     thread::spawn(move || {
         let mut planner = FftPlanner::<f32>::new();
@@ -119,6 +134,15 @@ fn main() {
         let mut smoothed_freq = vec![0.0f32; OUT_FREQ_BINS];
 
         loop {
+            let t_now = now_ms();
+            let full_active = t_now.saturating_sub(full_req_dsp.load(Ordering::Relaxed)) < 2000;
+            let bass_active = t_now.saturating_sub(bass_req_dsp.load(Ordering::Relaxed)) < 2000;
+
+            if !full_active && !bass_active {
+                thread::sleep(std::time::Duration::from_millis(220));
+                continue;
+            }
+
             let (sr, dev) = {
                 let g = dsp_shared.lock().unwrap();
                 for (dst, &src) in samples.iter_mut().zip(g.ring.iter()) {
@@ -137,8 +161,9 @@ fn main() {
             let max_db = -16.0f32;
             let db_range = max_db - min_db;
 
-            let mut freq_bytes = Vec::with_capacity(OUT_FREQ_BINS);
-            for b in 0..OUT_FREQ_BINS {
+            let calc_bins = if full_active { OUT_FREQ_BINS } else { 48 };
+            let mut freq_bytes = Vec::with_capacity(calc_bins);
+            for b in 0..calc_bins {
                 let mag = fft_buf[b].norm() * norm;
                 let db = 20.0 * (mag + 1e-7).log10();
                 let scaled = ((db - min_db) / db_range).clamp(0.0, 1.0);
@@ -146,37 +171,55 @@ fn main() {
                 freq_bytes.push((smoothed_freq[b] * 255.0) as u8);
             }
 
-            let step = FFT_SIZE / OUT_WAVE_BINS;
-            let mut wave_bytes = Vec::with_capacity(OUT_WAVE_BINS);
-            for i in 0..OUT_WAVE_BINS {
-                let start = i * step;
-                let end = (start + step).min(FFT_SIZE);
-                let mut peak = 0.0f32;
-                for &s in &samples[start..end] {
-                    let a = s.abs();
-                    if a > peak {
-                        peak = a;
+            // Compute 5 bass bands (~20Hz - 250Hz) for lightweight overlay spectrum
+            let bass_ranges: [(usize, usize); 5] = [(3, 7), (7, 13), (13, 21), (21, 31), (31, 43)];
+            let mut b5 = [0u8; 5];
+            for (idx, (lo, hi)) in bass_ranges.iter().enumerate() {
+                let mut peak = 0u8;
+                for b in *lo..(*hi).min(freq_bytes.len()) {
+                    if freq_bytes[b] > peak {
+                        peak = freq_bytes[b];
                     }
                 }
-                wave_bytes.push((peak.clamp(0.0, 1.0) * 255.0) as u8);
+                b5[idx] = peak;
+            }
+            if let Ok(mut bw) = bass_writer.lock() {
+                *bw = b5;
             }
 
-            let freq_str: Vec<String> = freq_bytes.iter().map(|v| v.to_string()).collect();
-            let wave_str: Vec<String> = wave_bytes.iter().map(|v| v.to_string()).collect();
-            let escaped_dev = dev.replace('\\', "\\\\").replace('"', "\\\"");
-            let payload = format!(
-                "{{\"active\":true,\"sampleRate\":{},\"device\":\"{}\",\"freq\":[{}],\"wave\":[{}]}}",
-                sr,
-                escaped_dev,
-                freq_str.join(","),
-                wave_str.join(",")
-            );
+            if full_active {
+                let step = FFT_SIZE / OUT_WAVE_BINS;
+                let mut wave_bytes = Vec::with_capacity(OUT_WAVE_BINS);
+                for i in 0..OUT_WAVE_BINS {
+                    let start = i * step;
+                    let end = (start + step).min(FFT_SIZE);
+                    let mut peak = 0.0f32;
+                    for &s in &samples[start..end] {
+                        let a = s.abs();
+                        if a > peak {
+                            peak = a;
+                        }
+                    }
+                    wave_bytes.push((peak.clamp(0.0, 1.0) * 255.0) as u8);
+                }
 
-            if let Ok(mut j) = json_writer.lock() {
-                *j = payload;
+                let freq_str: Vec<String> = freq_bytes.iter().map(|v| v.to_string()).collect();
+                let wave_str: Vec<String> = wave_bytes.iter().map(|v| v.to_string()).collect();
+                let escaped_dev = dev.replace('\\', "\\\\").replace('"', "\\\"");
+                let payload = format!(
+                    "{{\"active\":true,\"sampleRate\":{},\"device\":\"{}\",\"freq\":[{}],\"wave\":[{}]}}",
+                    sr,
+                    escaped_dev,
+                    freq_str.join(","),
+                    wave_str.join(",")
+                );
+
+                if let Ok(mut j) = json_writer.lock() {
+                    *j = payload;
+                }
             }
 
-            thread::sleep(std::time::Duration::from_millis(15));
+            thread::sleep(std::time::Duration::from_millis(16));
         }
     });
 
@@ -185,6 +228,9 @@ fn main() {
 
     for stream in listener.incoming().flatten() {
         let json_reader = Arc::clone(&latest_json);
+        let bass_reader = Arc::clone(&latest_bass);
+        let full_req_http = Arc::clone(&last_full_req_ms);
+        let bass_req_http = Arc::clone(&last_bass_req_ms);
         thread::spawn(move || {
             let mut s = stream;
             let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
@@ -206,6 +252,20 @@ fn main() {
                 let _ = s.write_all(resp.as_bytes());
                 return;
             }
+            if buf[..total].starts_with(b"GET /bass") {
+                bass_req_http.store(now_ms(), Ordering::Relaxed);
+                let b = *bass_reader.lock().unwrap();
+                let body = format!("{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4]);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                return;
+            }
+            full_req_http.store(now_ms(), Ordering::Relaxed);
             let body = json_reader.lock().unwrap().clone();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

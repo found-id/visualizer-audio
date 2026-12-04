@@ -15,6 +15,333 @@ use eframe::egui::{
 };
 
 #[cfg(target_os = "windows")]
+mod backdrop_blur {
+    use std::ffi::c_void;
+
+    type Hwnd = isize;
+    type Hdc = isize;
+    type Hbitmap = isize;
+    type Hgdiobj = isize;
+    type Bool = i32;
+
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const HALFTONE: i32 = 4;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
+        fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> Bool;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut WinRect) -> Bool;
+        fn GetDC(hwnd: Hwnd) -> Hdc;
+        fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        fn DeleteDC(hdc: Hdc) -> Bool;
+        fn CreateDIBSection(
+            hdc: Hdc,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: isize,
+            offset: u32,
+        ) -> Hbitmap;
+        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+        fn DeleteObject(ho: Hgdiobj) -> Bool;
+        fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
+        fn StretchBlt(
+            hdc_dest: Hdc,
+            x_dest: i32,
+            y_dest: i32,
+            w_dest: i32,
+            h_dest: i32,
+            hdc_src: Hdc,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
+            rop: u32,
+        ) -> Bool;
+    }
+
+    pub fn find_overlay_hwnd() -> isize {
+        let title: Vec<u16> = "Cobra Audio Overlay\0".encode_utf16().collect();
+        unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
+    }
+
+    pub fn set_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let flag = if exclude { WDA_EXCLUDEFROMCAPTURE } else { 0 };
+        unsafe { SetWindowDisplayAffinity(hwnd, flag) != 0 }
+    }
+
+    fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+        let inv = 1.0_f32 / ((r * 2 + 1) as f32);
+        for y in 0..h {
+            let row = y * w;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for dx in -(r as isize)..=(r as isize) {
+                let x = dx.clamp(0, (w - 1) as isize) as usize;
+                let idx = (row + x) * 4;
+                sr += src[idx] as u32;
+                sg += src[idx + 1] as u32;
+                sb += src[idx + 2] as u32;
+            }
+            for x in 0..w {
+                let out_idx = (row + x) * 4;
+                dst[out_idx] = (sr as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 1] = (sg as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 2] = (sb as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 3] = 255;
+
+                let x_sub = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
+                let x_add = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                let i_sub = (row + x_sub) * 4;
+                let i_add = (row + x_add) * 4;
+                sr = sr + src[i_add] as u32 - src[i_sub] as u32;
+                sg = sg + src[i_add + 1] as u32 - src[i_sub + 1] as u32;
+                sb = sb + src[i_add + 2] as u32 - src[i_sub + 2] as u32;
+            }
+        }
+    }
+
+    fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+        let inv = 1.0_f32 / ((r * 2 + 1) as f32);
+        for x in 0..w {
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for dy in -(r as isize)..=(r as isize) {
+                let y = dy.clamp(0, (h - 1) as isize) as usize;
+                let idx = (y * w + x) * 4;
+                sr += src[idx] as u32;
+                sg += src[idx + 1] as u32;
+                sb += src[idx + 2] as u32;
+            }
+            for y in 0..h {
+                let out_idx = (y * w + x) * 4;
+                dst[out_idx] = (sr as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 1] = (sg as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 2] = (sb as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 3] = 255;
+
+                let y_sub = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
+                let y_add = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
+                let i_sub = (y_sub * w + x) * 4;
+                let i_add = (y_add * w + x) * 4;
+                sr = sr + src[i_add] as u32 - src[i_sub] as u32;
+                sg = sg + src[i_add + 1] as u32 - src[i_sub + 1] as u32;
+                sb = sb + src[i_add + 2] as u32 - src[i_sub + 2] as u32;
+            }
+        }
+    }
+
+    fn apply_rounded_mask_rect(bytes: &mut [u8], w: usize, h: usize, radius: f32) {
+        let wf = w as f32;
+        let hf = h as f32;
+        let r = radius.min(wf * 0.5).min(hf * 0.5);
+        for y in 0..h {
+            let py = y as f32 + 0.5;
+            let dy = if py < r {
+                r - py
+            } else if py > hf - r {
+                py - (hf - r)
+            } else {
+                0.0
+            };
+            if dy <= 0.0 {
+                continue;
+            }
+            for x in 0..w {
+                let px = x as f32 + 0.5;
+                let dx = if px < r {
+                    r - px
+                } else if px > wf - r {
+                    px - (wf - r)
+                } else {
+                    0.0
+                };
+                if dx > 0.0 {
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let idx = (y * w + x) * 4 + 3;
+                    if dist > r + 0.75 {
+                        bytes[idx] = 0;
+                    } else if dist > r - 0.75 {
+                        let cov = ((r + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
+                        bytes[idx] = (bytes[idx] as f32 * cov).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn capture_blurred_bar(
+        hwnd: isize,
+        rel_left_px: i32,
+        rel_top_px: i32,
+        phys_w: i32,
+        phys_h: i32,
+        blur_radius_px: f32,
+        corner_radius_px: f32,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        if hwnd == 0 || phys_w < 16 || phys_h < 12 {
+            return None;
+        }
+        let mut wr = WinRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if GetWindowRect(hwnd, &mut wr) == 0 {
+                return None;
+            }
+        }
+        let src_x = wr.left + rel_left_px;
+        let src_y = wr.top + rel_top_px;
+        let cap_w = ((phys_w / 2).clamp(64, 420)) as usize;
+        let cap_h = ((phys_h / 2).clamp(16, 48)) as usize;
+
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                ReleaseDC(0, screen_dc);
+                return None;
+            }
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: cap_w as i32,
+                    bi_height: -(cap_h as i32), // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if hbmp == 0 || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(0, screen_dc);
+                return None;
+            }
+            let old = SelectObject(mem_dc, hbmp);
+            SetStretchBltMode(mem_dc, HALFTONE);
+            let ok = StretchBlt(
+                mem_dc,
+                0,
+                0,
+                cap_w as i32,
+                cap_h as i32,
+                screen_dc,
+                src_x,
+                src_y,
+                phys_w,
+                phys_h,
+                SRCCOPY,
+            );
+            let mut rgba = Vec::new();
+            if ok != 0 {
+                let len = cap_w * cap_h * 4;
+                let raw = std::slice::from_raw_parts(bits as *const u8, len);
+                rgba.resize(len, 255);
+                for i in (0..len).step_by(4) {
+                    rgba[i] = raw[i + 2];     // R
+                    rgba[i + 1] = raw[i + 1]; // G
+                    rgba[i + 2] = raw[i];     // B
+                    rgba[i + 3] = 255;
+                }
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(hbmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen_dc);
+
+            if rgba.is_empty() {
+                return None;
+            }
+
+            let r = ((blur_radius_px * 0.45).round() as usize).clamp(1, 14);
+            let mut tmp = vec![255u8; rgba.len()];
+            // 2-pass separable box blur approximates smooth Gaussian blur
+            box_blur_h(&rgba, &mut tmp, cap_w, cap_h, r);
+            box_blur_v(&tmp, &mut rgba, cap_w, cap_h, r);
+            box_blur_h(&rgba, &mut tmp, cap_w, cap_h, (r / 2).max(1));
+            box_blur_v(&tmp, &mut rgba, cap_w, cap_h, (r / 2).max(1));
+
+            let half_rad = (corner_radius_px * 0.5).max(2.0);
+            apply_rounded_mask_rect(&mut rgba, cap_w, cap_h, half_rad);
+            Some((cap_w, cap_h, rgba))
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod backdrop_blur {
+    pub fn find_overlay_hwnd() -> isize { 0 }
+    pub fn set_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool { false }
+    pub fn capture_blurred_bar(
+        _hwnd: isize,
+        _rel_left_px: i32,
+        _rel_top_px: i32,
+        _phys_w: i32,
+        _phys_h: i32,
+        _blur_radius_px: f32,
+        _corner_radius_px: f32,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
 extern "system" {
     fn GetAsyncKeyState(vKey: i32) -> i16;
 }
@@ -62,8 +389,13 @@ struct OverlayFeed {
     show_prev_next: bool,
     dof_blur: bool,
     lyrics_style: String,
+    anim_style: String,
     click_through: bool,
     show_bg: bool,
+    glass_effect: bool,
+    real_blur: bool,
+    blur_radius: f32,
+    bar_radius: f32,
     bg_color: [u8; 3],
     bg_opacity: f32,
     show_outline: bool,
@@ -74,6 +406,13 @@ struct OverlayFeed {
     shadow_strength: f32,
     text_glow: bool,
     text_outline: bool,
+    show_spectrum: bool,
+    spectrum_style: String,
+    spectrum_bars: usize,
+    spectrum_gain: f32,
+    spectrum_color: [u8; 3],
+    lyrics_bg: bool,
+    lyrics_bg_opacity: f32,
     show_controls: bool,
     reset_pos_token: u64,
 }
@@ -98,8 +437,13 @@ impl Default for OverlayFeed {
             show_prev_next: true,
             dof_blur: false,
             lyrics_style: "cinema".to_string(),
+            anim_style: "cobra".to_string(),
             click_through: false,
             show_bg: true,
+            glass_effect: true,
+            real_blur: true,
+            blur_radius: 10.0,
+            bar_radius: 16.0,
             bg_color: [15, 16, 20],
             bg_opacity: 0.68,
             show_outline: true,
@@ -110,6 +454,13 @@ impl Default for OverlayFeed {
             shadow_strength: 0.65,
             text_glow: false,
             text_outline: false,
+            show_spectrum: true,
+            spectrum_style: "pill".to_string(),
+            spectrum_bars: 7,
+            spectrum_gain: 1.35,
+            spectrum_color: [255, 255, 255],
+            lyrics_bg: false,
+            lyrics_bg_opacity: 0.45,
             show_controls: true,
             reset_pos_token: 0,
         }
@@ -172,6 +523,61 @@ fn http_get_bytes(path: &str) -> Option<Vec<u8>> {
     Some(body.to_vec())
 }
 
+fn fetch_bass_spectrum(gain: f32, num_bars: usize) -> Option<[f32; 12]> {
+    let addr: SocketAddr = "127.0.0.1:19848".parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:19848\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut raw = Vec::with_capacity(8192);
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let freq_pos = text.find("\"freq\":[")?;
+    let rest = &text[freq_pos + 8..];
+    let end_pos = rest.find(']')?;
+    let nums_str = &rest[..end_pos];
+
+    // Take first 256 FFT bins (Sub-bass ~20Hz up to High Voice ~4.5kHz) and group logarithmically
+    let mut bins = [0.0_f32; 256];
+    let mut count = 0usize;
+    for part in nums_str.split(',').take(256) {
+        if let Ok(v) = part.trim().parse::<f32>() {
+            bins[count] = v / 255.0;
+            count += 1;
+        }
+    }
+    if count < 12 {
+        return None;
+    }
+    let nb = num_bars.clamp(3, 12);
+    let mut out = [0.0_f32; 12];
+    let min_bin = 1.0_f32;
+    let max_bin = (count as f32).max(16.0);
+    for i in 0..nb {
+        let t0 = (i as f32) / (nb as f32);
+        let t1 = ((i + 1) as f32) / (nb as f32);
+        let s = (min_bin * (max_bin / min_bin).powf(t0)).floor() as usize;
+        let e = ((min_bin * (max_bin / min_bin).powf(t1)).ceil() as usize)
+            .max(s + 1)
+            .min(count);
+        let mut peak = 0.0_f32;
+        let mut sum = 0.0_f32;
+        for &v in &bins[s..e] {
+            sum += v;
+            if v > peak {
+                peak = v;
+            }
+        }
+        let avg = sum / (e - s).max(1) as f32;
+        let raw_lvl = (avg * 0.45 + peak * 0.55).clamp(0.0, 1.0);
+        // Perceptual boost + slight high-band tilt so mid/high voice bars move vividly alongside bass
+        let tilt = 1.0 + (i as f32 / nb.max(1) as f32) * 0.65;
+        out[i] = (raw_lvl.powf(0.75) * gain * tilt).clamp(0.0, 1.0);
+    }
+    Some(out)
+}
+
 fn send_bridge_get(path: String) {
     thread::spawn(move || {
         let _ = http_get_bytes(&path);
@@ -180,6 +586,78 @@ fn send_bridge_get(path: String) {
 
 fn send_media_cmd(cmd: &'static str) {
     send_bridge_get(format!("/api/control?cmd={}", cmd));
+}
+
+/// Ultra-lightweight 5-band bass extractor from audio-bridge (parses only first 48 FFT bins)
+fn fetch_bass_5_bars() -> Option<[f32; 5]> {
+    let addr: SocketAddr = "127.0.0.1:19848".parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:19848\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut buf = [0u8; 2048];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                total += n;
+                if total > 512 && buf[..total].windows(8).any(|w| w == b"\"freq\":[") {
+                    if total >= 768 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let slice = &buf[..total];
+    let pos = slice.windows(8).position(|w| w == b"\"freq\":[")? + 8;
+    let mut bins = [0.0_f32; 48];
+    let mut count = 0usize;
+    let mut num = 0u32;
+    let mut in_num = false;
+    for &b in &slice[pos..] {
+        if b.is_ascii_digit() {
+            num = num * 10 + (b - b'0') as u32;
+            in_num = true;
+        } else {
+            if in_num {
+                bins[count] = (num as f32) / 255.0;
+                count += 1;
+                num = 0;
+                in_num = false;
+                if count >= 48 {
+                    break;
+                }
+            }
+            if b == b']' {
+                break;
+            }
+        }
+    }
+    if count < 10 {
+        return None;
+    }
+    // 5 logarithmic bass bands (~20Hz to ~260Hz at 48kHz / 8192 FFT)
+    let ranges: [(usize, usize); 5] = [(3, 7), (7, 12), (12, 19), (19, 30), (30, 44)];
+    let mut out = [0.0_f32; 5];
+    for (bi, &(s, e)) in ranges.iter().enumerate() {
+        let end = e.min(count);
+        if s < end {
+            let mut sum = 0.0_f32;
+            let mut peak = 0.0_f32;
+            for &v in &bins[s..end] {
+                sum += v;
+                if v > peak {
+                    peak = v;
+                }
+            }
+            let avg = sum / ((end - s) as f32);
+            out[bi] = (avg * 0.55 + peak * 0.45).clamp(0.0, 1.0);
+        }
+    }
+    Some(out)
 }
 
 fn fetch_overlay_feed() -> Option<OverlayFeed> {
@@ -206,8 +684,13 @@ fn fetch_overlay_feed() -> Option<OverlayFeed> {
                 "show_prev_next" => feed.show_prev_next = v == "1",
                 "dof_blur" => feed.dof_blur = v == "1",
                 "lyrics_style" => feed.lyrics_style = v.to_string(),
+                "anim_style" => feed.anim_style = v.to_string(),
                 "click_through" => feed.click_through = v == "1",
                 "show_bg" => feed.show_bg = v == "1",
+                "glass_effect" => feed.glass_effect = v == "1",
+                "real_blur" => feed.real_blur = v == "1",
+                "blur_radius" => feed.blur_radius = v.parse::<f32>().unwrap_or(10.0).clamp(2.0, 24.0),
+                "bar_radius" => feed.bar_radius = v.parse::<f32>().unwrap_or(16.0).clamp(4.0, 28.0),
                 "bg_color" => feed.bg_color = parse_hex_color(v, [15, 16, 20]),
                 "bg_opacity" => feed.bg_opacity = v.parse::<f32>().unwrap_or(0.68).clamp(0.0, 1.0),
                 "show_outline" => feed.show_outline = v == "1",
@@ -218,6 +701,13 @@ fn fetch_overlay_feed() -> Option<OverlayFeed> {
                 "shadow_strength" => feed.shadow_strength = v.parse::<f32>().unwrap_or(0.65).clamp(0.0, 1.0),
                 "text_glow" => feed.text_glow = v == "1",
                 "text_outline" => feed.text_outline = v == "1",
+                "show_spectrum" => feed.show_spectrum = v == "1",
+                "spectrum_style" => feed.spectrum_style = v.to_string(),
+                "spectrum_bars" => feed.spectrum_bars = v.parse::<usize>().unwrap_or(7).clamp(3, 12),
+                "spectrum_gain" => feed.spectrum_gain = v.parse::<f32>().unwrap_or(1.35).clamp(0.5, 3.0),
+                "spectrum_color" => feed.spectrum_color = parse_hex_color(v, [255, 255, 255]),
+                "lyrics_bg" => feed.lyrics_bg = v == "1",
+                "lyrics_bg_opacity" => feed.lyrics_bg_opacity = v.parse::<f32>().unwrap_or(0.45).clamp(0.0, 1.0),
                 "show_controls" => feed.show_controls = v == "1",
                 "reset_pos_token" => feed.reset_pos_token = v.parse::<u64>().unwrap_or(0),
                 "words" => {
@@ -245,11 +735,17 @@ fn fetch_overlay_feed() -> Option<OverlayFeed> {
 fn install_app_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let regular_candidates = [
+        r"assets\fonts\Satoshi-Regular.ttf",
+        r"assets\fonts\Satoshi-Medium.ttf",
+        r"C:\Windows\Fonts\Satoshi-Regular.ttf",
         r"C:\Windows\Fonts\SegUIVar.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
     ];
     let bold_candidates = [
+        r"assets\fonts\Satoshi-Bold.ttf",
+        r"assets\fonts\Satoshi-Black.ttf",
+        r"C:\Windows\Fonts\Satoshi-Bold.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\SegUIVar.ttf",
         r"C:\Windows\Fonts\arialbd.ttf",
@@ -289,6 +785,26 @@ fn install_app_fonts(ctx: &egui::Context) {
                 .cloned()
                 .unwrap_or_default(),
         );
+    }
+
+    // CJK (Chinese / Japanese / Korean) fallback fonts so foreign lyrics never render as boxes
+    let cjk_candidates = [
+        ("cjk_zh", r"C:\Windows\Fonts\msyh.ttc"),
+        ("cjk_jp", r"C:\Windows\Fonts\YuGothM.ttc"),
+        ("cjk_kr", r"C:\Windows\Fonts\malgun.ttf"),
+    ];
+    for (name, path) in cjk_candidates {
+        if let Ok(bytes) = fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), FontData::from_owned(bytes));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.push(name.to_owned());
+            }
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Name("bold".into())) {
+                fam.push(name.to_owned());
+            }
+        }
     }
 
     ctx.set_fonts(fonts);
@@ -558,9 +1074,17 @@ struct WordAnim {
 struct LyricsOverlayApp {
     state: Arc<Mutex<OverlayFeed>>,
     cover_rgba: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
+    bass_targets: Arc<Mutex<[f32; 12]>>,
+    bass_levels: [f32; 12],
     hidden_by_hotkey: Arc<AtomicBool>,
     cover_tex: Option<TextureHandle>,
     loaded_cover_ver: u64,
+    backdrop_tex: Option<TextureHandle>,
+    lyrics_backdrop_tex: Option<TextureHandle>,
+    overlay_hwnd: isize,
+    capture_excluded: bool,
+    last_backdrop_at: Instant,
+    last_lyrics_backdrop_at: Instant,
     last_pos_mode: String,
     last_click_through: bool,
     last_hidden_state: bool,
@@ -581,15 +1105,24 @@ impl LyricsOverlayApp {
         state: Arc<Mutex<OverlayFeed>>,
         cover_rgba: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
         hidden_by_hotkey: Arc<AtomicBool>,
+        bass_targets: Arc<Mutex<[f32; 12]>>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         install_app_fonts(&cc.egui_ctx);
         Self {
             state,
             cover_rgba,
+            bass_targets,
+            bass_levels: [0.0; 12],
             hidden_by_hotkey,
             cover_tex: None,
             loaded_cover_ver: 0,
+            backdrop_tex: None,
+            lyrics_backdrop_tex: None,
+            overlay_hwnd: 0,
+            capture_excluded: false,
+            last_backdrop_at: Instant::now() - Duration::from_secs(1),
+            last_lyrics_backdrop_at: Instant::now() - Duration::from_secs(1),
             last_pos_mode: String::new(),
             last_click_through: false,
             last_hidden_state: false,
@@ -666,7 +1199,34 @@ impl eframe::App for LyricsOverlayApp {
                 }
             }
         }
-        if anim_running || feed.loading {
+        if let Some((opt_val, at)) = self.optimistic_playing {
+            if opt_val == feed.playing || at.elapsed() > Duration::from_millis(1200) {
+                self.optimistic_playing = None;
+            }
+        }
+        let effective_playing = self
+            .optimistic_playing
+            .map(|(v, _)| v)
+            .unwrap_or(feed.playing);
+
+        let mut spec_active = false;
+        if feed.show_controls && feed.show_spectrum {
+            let targets = *self.bass_targets.lock().unwrap();
+            for i in 0..12 {
+                let t = targets[i];
+                let rate = if t > self.bass_levels[i] { 0.52 } else { 0.22 };
+                self.bass_levels[i] += (t - self.bass_levels[i]) * rate;
+                if self.bass_levels[i] > 0.008 || t > 0.008 {
+                    spec_active = true;
+                }
+            }
+        } else {
+            for i in 0..12 {
+                self.bass_levels[i] *= 0.80;
+            }
+        }
+
+        if anim_running || feed.loading || spec_active {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -687,16 +1247,6 @@ impl eframe::App for LyricsOverlayApp {
             self.cover_tex = None;
             self.loaded_cover_ver = 0;
         }
-
-        if let Some((opt_val, at)) = self.optimistic_playing {
-            if opt_val == feed.playing || at.elapsed() > Duration::from_millis(1200) {
-                self.optimistic_playing = None;
-            }
-        }
-        let effective_playing = self
-            .optimistic_playing
-            .map(|(v, _)| v)
-            .unwrap_or(feed.playing);
 
         if feed.reset_pos_token != self.last_reset_token {
             self.last_reset_token = feed.reset_pos_token;
@@ -764,6 +1314,16 @@ impl eframe::App for LyricsOverlayApp {
                     );
                     lyr_top_anchor = bar_rect.bottom() + 16.0;
 
+                    let bar_rad = Rounding::same(feed.bar_radius.clamp(4.0, 28.0));
+                    if feed.show_bg && feed.glass_effect {
+                        // Subtle outer ambient shadow
+                        painter.rect_filled(
+                            bar_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
+                            bar_rad,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, (48.0 * op) as u8),
+                        );
+                    }
+
                     let bg_fill = if feed.show_bg {
                         let a = (255.0 * feed.bg_opacity * op).round().clamp(0.0, 255.0) as u8;
                         Color32::from_rgba_unmultiplied(
@@ -776,7 +1336,11 @@ impl eframe::App for LyricsOverlayApp {
                         Color32::TRANSPARENT
                     };
                     let outline_stroke = if feed.show_outline {
-                        let a = (48.0 * op).round().clamp(0.0, 255.0) as u8;
+                        let a = if feed.glass_effect {
+                            (68.0 * op).round().clamp(0.0, 255.0) as u8
+                        } else {
+                            (48.0 * op).round().clamp(0.0, 255.0) as u8
+                        };
                         Stroke::new(
                             1.0_f32,
                             Color32::from_rgba_unmultiplied(
@@ -790,7 +1354,70 @@ impl eframe::App for LyricsOverlayApp {
                         Stroke::NONE
                     };
 
-                    painter.rect(bar_rect, Rounding::same(16.0), bg_fill, outline_stroke);
+                    // Real Backdrop Blur: capture live screen pixels behind bar_rect (excluding overlay itself)
+                    if feed.show_bg && feed.real_blur {
+                        if self.overlay_hwnd == 0 {
+                            self.overlay_hwnd = backdrop_blur::find_overlay_hwnd();
+                        }
+                        if self.overlay_hwnd != 0 && !self.capture_excluded {
+                            self.capture_excluded =
+                                backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, true);
+                        }
+                        if self.capture_excluded
+                            && self.last_backdrop_at.elapsed() >= Duration::from_millis(45)
+                        {
+                            self.last_backdrop_at = now;
+                            let ppp = ctx.pixels_per_point();
+                            let rel_l = (bar_rect.left() * ppp).round() as i32;
+                            let rel_t = (bar_rect.top() * ppp).round() as i32;
+                            let phys_w = (bar_rect.width() * ppp).round() as i32;
+                            let phys_h = (bar_rect.height() * ppp).round() as i32;
+                            if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_bar(
+                                self.overlay_hwnd,
+                                rel_l,
+                                rel_t,
+                                phys_w,
+                                phys_h,
+                                feed.blur_radius,
+                                feed.bar_radius * ppp,
+                            ) {
+                                let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
+                                if let Some(tex) = &mut self.backdrop_tex {
+                                    tex.set(img, TextureOptions::LINEAR);
+                                } else {
+                                    self.backdrop_tex = Some(ctx.load_texture(
+                                        "overlay_real_backdrop",
+                                        img,
+                                        TextureOptions::LINEAR,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(tex) = &self.backdrop_tex {
+                            painter.image(
+                                tex.id(),
+                                bar_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (255.0 * op).round().clamp(0.0, 255.0) as u8,
+                                ),
+                            );
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(45));
+                    } else {
+                        if self.backdrop_tex.is_some() {
+                            self.backdrop_tex = None;
+                        }
+                        if !feed.lyrics_bg && self.capture_excluded && self.overlay_hwnd != 0 {
+                            backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, false);
+                            self.capture_excluded = false;
+                        }
+                    }
+
+                    painter.rect(bar_rect, bar_rad, bg_fill, outline_stroke);
 
                     // Sleek animated loading bar along bottom edge of control pill during track/lyrics load
                     if feed.loading {
@@ -850,10 +1477,16 @@ impl eframe::App for LyricsOverlayApp {
                         );
                     }
 
-                    // Track title & artist (dynamically fitted to custom bar_w)
+                    // Track title & artist (dynamically fitted to custom bar_w & spectrum)
                     let text_left = cov_rect.right() + 10.0;
-                    let max_title_chars = ((bar_w - 208.0).max(70.0) / 7.2).round() as usize;
-                    let max_artist_chars = ((bar_w - 208.0).max(70.0) / 6.2).round() as usize;
+                    let nb_vis = feed.spectrum_bars.clamp(3, 12);
+                    let spec_reserve = if feed.show_spectrum {
+                        (nb_vis as f32) * 5.8 + 10.0
+                    } else {
+                        0.0
+                    };
+                    let max_title_chars = ((bar_w - 208.0 - spec_reserve).max(60.0) / 7.2).round() as usize;
+                    let max_artist_chars = ((bar_w - 208.0 - spec_reserve).max(60.0) / 6.2).round() as usize;
                     let title_str = if feed.active && !feed.title.is_empty() {
                         truncate_str(&feed.title, max_title_chars.clamp(10, 64))
                     } else {
@@ -897,6 +1530,42 @@ impl eframe::App for LyricsOverlayApp {
                     let next_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 76.0, btn_y), Vec2::splat(24.0));
                     let play_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 106.0, btn_y), Vec2::splat(28.0));
                     let prev_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 136.0, btn_y), Vec2::splat(24.0));
+
+                    // Configurable 3-12 Bar Bass-to-High-Voice Spectrum (right before Prev button)
+                    if feed.show_spectrum {
+                        let nb = feed.spectrum_bars.clamp(3, 12);
+                        let spec_right = prev_rect.left() - 10.0;
+                        let bar_w_px = 3.0_f32;
+                        let bar_gap = 2.6_f32;
+                        let total_spec_w = (nb as f32) * bar_w_px + ((nb - 1) as f32) * bar_gap;
+                        let spec_left = spec_right - total_spec_w;
+                        let max_h = 24.0_f32;
+                        let min_h = 3.5_f32;
+                        let spec_col = Color32::from_rgba_unmultiplied(
+                            feed.spectrum_color[0],
+                            feed.spectrum_color[1],
+                            feed.spectrum_color[2],
+                            (235.0 * op) as u8,
+                        );
+                        for i in 0..nb {
+                            let lvl = self.bass_levels[i].clamp(0.0, 1.0);
+                            let h = min_h + (max_h - min_h) * lvl;
+                            let bx = spec_left + i as f32 * (bar_w_px + bar_gap);
+                            let r = if feed.spectrum_style == "bars" {
+                                let bottom = btn_y + max_h * 0.5;
+                                Rect::from_min_max(
+                                    Pos2::new(bx, bottom - h),
+                                    Pos2::new(bx + bar_w_px, bottom),
+                                )
+                            } else {
+                                Rect::from_center_size(
+                                    Pos2::new(bx + bar_w_px * 0.5, btn_y),
+                                    Vec2::new(bar_w_px, h),
+                                )
+                            };
+                            painter.rect_filled(r, Rounding::same(1.5), spec_col);
+                        }
+                    }
 
                     let draw_vec_btn = |r: Rect,
                                         filled: bool,
@@ -980,12 +1649,21 @@ impl eframe::App for LyricsOverlayApp {
                     }
                 }
 
-                // 2. App-Matched Animated Lyrics (Clean, Galley-cached, Auto-wrapping)
-                let line_t = (now.duration_since(self.line_enter_at).as_secs_f32() / 0.45).min(1.0);
-                let line_ease = ease_out_expo_like(line_t);
-                let line_y_enter = (1.0 - line_ease) * 8.0 * scale;
-                let line_scale_enter = lerp(0.97, 1.0, line_ease);
-                let line_alpha_enter = line_ease;
+                // 2. App-Matched Animated Lyrics (Cobra In-App Bounce / Soft Fade / Static)
+                let (line_y_enter, line_scale_enter, line_alpha_enter) = match feed.anim_style.as_str() {
+                    "none" => (0.0_f32, 1.0_f32, 1.0_f32),
+                    "soft" => {
+                        let t = (now.duration_since(self.line_enter_at).as_secs_f32() / 0.40).min(1.0);
+                        let e = ease_out_expo_like(t);
+                        ((1.0 - e) * 4.5 * scale, 1.0, e)
+                    }
+                    _ => {
+                        // Exact Cobra Audio in-app lineRiseIn: 0.48s, 10px rise, 0.96 -> 1.0 scale
+                        let t = (now.duration_since(self.line_enter_at).as_secs_f32() / 0.48).min(1.0);
+                        let e = ease_out_expo_like(t);
+                        ((1.0 - e) * 10.0 * scale, lerp(0.96, 1.0, e), e)
+                    }
+                };
                 let is_cinema = feed.lyrics_style != "karaoke";
                 let active_rgb = if is_cinema {
                     feed.text_color
@@ -1012,7 +1690,8 @@ impl eframe::App for LyricsOverlayApp {
                 let row_count: usize;
                 struct LayoutWord {
                     galley: Arc<Galley>,
-                    width: f32,
+                    base_w: f32,
+                    scaled_w: f32,
                     height: f32,
                     y_off: f32,
                     col: Color32,
@@ -1041,15 +1720,24 @@ impl eframe::App for LyricsOverlayApp {
 
                         let (y_off, w_scale, col, glow_strength) = match w.state {
                             2 => {
-                                let p = (wa_elapsed / 0.38).clamp(0.0, 1.0);
-                                let (yb, sb) = if p < 0.45 {
-                                    let k = ease_out_expo_like(p / 0.45);
-                                    (lerp(0.0, -3.0 * scale, k), lerp(1.0, 1.05, k))
+                                let (yb, sb) = if feed.anim_style == "cobra" {
+                                    // Exact Cobra Audio in-app wordBouncePop: 0.36s, -4px, 1.0 -> 1.08 -> 1.03
+                                    let p = (wa_elapsed / 0.36).clamp(0.0, 1.0);
+                                    if p < 0.45 {
+                                        let k = ease_out_expo_like(p / 0.45);
+                                        (lerp(0.0, -4.0 * scale, k), lerp(1.0, 1.08, k))
+                                    } else {
+                                        let k = ease_out_expo_like((p - 0.45) / 0.55);
+                                        (lerp(-4.0 * scale, -1.5 * scale, k), lerp(1.08, 1.03, k))
+                                    }
                                 } else {
-                                    let k = ease_out_expo_like((p - 0.45) / 0.55);
-                                    (lerp(-3.0 * scale, -0.8 * scale, k), lerp(1.05, 1.018, k))
+                                    (0.0, 1.0)
                                 };
-                                let color_t = ease_out_expo_like((wa_elapsed / 0.24).clamp(0.0, 1.0));
+                                let color_t = if feed.anim_style == "none" {
+                                    1.0
+                                } else {
+                                    ease_out_expo_like((wa_elapsed / 0.24).clamp(0.0, 1.0))
+                                };
                                 let alpha = (255.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
                                 let c = lerp_rgb(feed.text_color, active_rgb, color_t, alpha);
                                 (yb, sb, c, color_t)
@@ -1079,8 +1767,14 @@ impl eframe::App for LyricsOverlayApp {
                             }
                         };
 
-                        let w_font = bold_font(curr_size * w_scale);
-                        let galley = painter.layout_no_wrap(w.text.clone(), w_font, Color32::PLACEHOLDER);
+                        let base_g = painter.layout_no_wrap(w.text.clone(), bold_font(base_curr_size), Color32::PLACEHOLDER);
+                        let base_w = base_g.size().x;
+                        let galley = if (w_scale - 1.0).abs() < 0.002 && (line_scale_enter - 1.0).abs() < 0.002 {
+                            base_g
+                        } else {
+                            let w_font = bold_font(curr_size * w_scale);
+                            painter.layout_no_wrap(w.text.clone(), w_font, Color32::PLACEHOLDER)
+                        };
                         let gw = galley.size().x;
                         let gh = galley.size().y;
 
@@ -1099,9 +1793,9 @@ impl eframe::App for LyricsOverlayApp {
                         };
 
                         let needed_w = if current_row.is_empty() {
-                            gw
+                            base_w
                         } else {
-                            space_w + gw
+                            space_w + base_w
                         };
                         if !current_row.is_empty() && row_w + needed_w > max_text_w {
                             word_rows.push((current_row, row_w, row_h));
@@ -1112,11 +1806,12 @@ impl eframe::App for LyricsOverlayApp {
                         if !current_row.is_empty() {
                             row_w += space_w;
                         }
-                        row_w += gw;
+                        row_w += base_w;
                         row_h = row_h.max(gh);
                         current_row.push(LayoutWord {
                             galley,
-                            width: gw,
+                            base_w,
+                            scaled_w: gw,
                             height: gh,
                             y_off,
                             col,
@@ -1172,6 +1867,116 @@ impl eframe::App for LyricsOverlayApp {
                         base_curr_h * 0.5 + 8.0
                     });
 
+                // Adaptive Lyrics Background + Real Backdrop Blur (sized to text width & height)
+                if feed.lyrics_bg {
+                    let mut max_w = 0.0_f32;
+                    if let Some((ref g, _, _)) = plain_curr_galley {
+                        max_w = max_w.max(g.size().x);
+                    } else if !word_rows.is_empty() {
+                        for (_, rw, _) in &word_rows {
+                            max_w = max_w.max(*rw);
+                        }
+                    }
+                    if feed.show_prev_next && !feed.prev.is_empty() {
+                        let g = layout_wrapped_centered(ctx, &feed.prev, sub_font.clone(), max_text_w);
+                        max_w = max_w.max(g.size().x);
+                    }
+                    if feed.show_prev_next && !feed.next.is_empty() {
+                        let g = layout_wrapped_centered(ctx, &feed.next, sub_font.clone(), max_text_w);
+                        max_w = max_w.max(g.size().x);
+                    }
+                    if max_w > 10.0 {
+                        let top_y = if feed.show_prev_next && !feed.prev.is_empty() {
+                            lyr_center_y - base_curr_h * 0.5 - line_gap * 0.65 - sub_size * 0.6
+                        } else {
+                            lyr_center_y - base_curr_h * 0.5
+                        };
+                        let bot_y = if feed.show_prev_next && !feed.next.is_empty() {
+                            lyr_center_y + base_curr_h * 0.5 + line_gap * 0.65 + sub_size * 0.6
+                        } else {
+                            lyr_center_y + base_curr_h * 0.5
+                        };
+                        let pad_x = 18.0_f32;
+                        let pad_y = 9.0_f32;
+                        let lbg_w = (max_w + pad_x * 2.0).min(rect.width() - 12.0);
+                        let lbg_rect = Rect::from_min_max(
+                            Pos2::new(cx - lbg_w * 0.5, (top_y - pad_y).max(rect.top() + 4.0)),
+                            Pos2::new(cx + lbg_w * 0.5, (bot_y + pad_y).min(rect.bottom() - 4.0)),
+                        );
+                        let lbg_rad = Rounding::same(14.0);
+
+                        if feed.real_blur {
+                            if self.overlay_hwnd == 0 {
+                                self.overlay_hwnd = backdrop_blur::find_overlay_hwnd();
+                            }
+                            if self.overlay_hwnd != 0 && !self.capture_excluded {
+                                self.capture_excluded =
+                                    backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, true);
+                            }
+                            if self.capture_excluded
+                                && self.last_lyrics_backdrop_at.elapsed() >= Duration::from_millis(55)
+                            {
+                                self.last_lyrics_backdrop_at = now;
+                                let ppp = ctx.pixels_per_point();
+                                if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_bar(
+                                    self.overlay_hwnd,
+                                    (lbg_rect.left() * ppp).round() as i32,
+                                    (lbg_rect.top() * ppp).round() as i32,
+                                    (lbg_rect.width() * ppp).round() as i32,
+                                    (lbg_rect.height() * ppp).round() as i32,
+                                    feed.blur_radius,
+                                    14.0 * ppp,
+                                ) {
+                                    let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
+                                    if let Some(tex) = &mut self.lyrics_backdrop_tex {
+                                        tex.set(img, TextureOptions::LINEAR);
+                                    } else {
+                                        self.lyrics_backdrop_tex = Some(ctx.load_texture(
+                                            "overlay_lyrics_backdrop",
+                                            img,
+                                            TextureOptions::LINEAR,
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(tex) = &self.lyrics_backdrop_tex {
+                                painter.image(
+                                    tex.id(),
+                                    lbg_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * op) as u8),
+                                );
+                            }
+                        } else if self.lyrics_backdrop_tex.is_some() {
+                            self.lyrics_backdrop_tex = None;
+                        }
+
+                        let lbg_alpha = (255.0 * feed.lyrics_bg_opacity * op).round().clamp(0.0, 255.0) as u8;
+                        let lbg_fill = Color32::from_rgba_unmultiplied(
+                            feed.bg_color[0],
+                            feed.bg_color[1],
+                            feed.bg_color[2],
+                            lbg_alpha,
+                        );
+                        let lbg_stroke = if feed.show_outline {
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    feed.outline_color[0],
+                                    feed.outline_color[1],
+                                    feed.outline_color[2],
+                                    (42.0 * op).round().clamp(0.0, 255.0) as u8,
+                                ),
+                            )
+                        } else {
+                            Stroke::NONE
+                        };
+                        painter.rect(lbg_rect, lbg_rad, lbg_fill, lbg_stroke);
+                    }
+                } else if self.lyrics_backdrop_tex.is_some() {
+                    self.lyrics_backdrop_tex = None;
+                }
+
                 // Prev line (stationary, wrapped, clean)
                 if feed.show_prev_next && !feed.prev.is_empty() {
                     let prev_y = lyr_center_y - base_curr_h * 0.5 - line_gap * 0.65;
@@ -1225,8 +2030,9 @@ impl eframe::App for LyricsOverlayApp {
                     for (row, rw, _rh) in word_rows {
                         let mut x_cursor = cx - rw * 0.5;
                         for it in row {
+                            let slot_cx = x_cursor + it.base_w * 0.5;
                             let tl = Pos2::new(
-                                x_cursor,
+                                slot_cx - it.scaled_w * 0.5,
                                 y_cursor + (base_row_h - it.height) * 0.5 + it.y_off,
                             );
                             draw_galley_effects(
@@ -1239,7 +2045,7 @@ impl eframe::App for LyricsOverlayApp {
                                 ol_a,
                                 it.glow_col,
                             );
-                            x_cursor += it.width + space_w;
+                            x_cursor += it.base_w + space_w;
                         }
                         y_cursor += base_row_h + row_gap;
                     }
@@ -1274,6 +2080,8 @@ fn main() {
     let cover_bg = Arc::clone(&cover_rgba);
     let hidden_flag = Arc::new(AtomicBool::new(false));
     let hidden_bg = Arc::clone(&hidden_flag);
+    let bass_targets = Arc::new(Mutex::new([0.0_f32; 12]));
+    let bass_bg = Arc::clone(&bass_targets);
 
     let native_options = eframe::NativeOptions {
         multisampling: 0,
@@ -1311,9 +2119,15 @@ fn main() {
                     was_hotkey_down = hk_down;
 
                     let mut is_playing = false;
+                    let mut want_spectrum = false;
+                    let mut spec_gain = 1.35_f32;
+                    let mut spec_bars = 7usize;
                     if let Some(new_feed) = fetch_overlay_feed() {
                         fail_streak = 0;
                         is_playing = new_feed.playing;
+                        want_spectrum = new_feed.show_controls && new_feed.show_spectrum;
+                        spec_gain = new_feed.spectrum_gain;
+                        spec_bars = new_feed.spectrum_bars;
                         let cov_ver = new_feed.cover_version;
                         if cov_ver > 0 && cov_ver != last_cov_ver {
                             if let Some(bytes) = http_get_bytes("/api/overlay-cover") {
@@ -1339,18 +2153,30 @@ fn main() {
                         }
                     }
 
-                    // Adaptive polling: responsive 85ms while playing, ultra-light 220ms/300ms when paused/hidden
-                    let sleep_ms = if hidden_bg.load(Ordering::Relaxed) {
+                    let is_hidden = hidden_bg.load(Ordering::Relaxed);
+                    if !is_hidden && want_spectrum {
+                        if let Some(bass) = fetch_bass_spectrum(spec_gain, spec_bars) {
+                            *bass_bg.lock().unwrap() = bass;
+                            if bass.iter().any(|&v| v > 0.01) {
+                                egui_ctx.request_repaint();
+                            }
+                        }
+                    }
+
+                    // Adaptive polling: 35ms when spectrum is enabled, 90ms when playing without spectrum, 220ms/300ms paused/hidden
+                    let sleep_ms = if is_hidden {
                         300
+                    } else if want_spectrum {
+                        35
                     } else if !is_playing {
                         220
                     } else {
-                        85
+                        90
                     };
                     thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
-            Ok(Box::new(LyricsOverlayApp::new(cc, state, cover_rgba, hidden_flag)))
+            Ok(Box::new(LyricsOverlayApp::new(cc, state, cover_rgba, hidden_flag, bass_targets)))
         }),
     );
 }

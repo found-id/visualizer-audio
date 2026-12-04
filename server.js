@@ -69,8 +69,13 @@ let overlayState = {
     showPrevNext: true,
     dofBlur: true,
     lyricsStyle: 'cinema',
+    animStyle: 'cobra',
     clickThrough: false,
     showBg: true,
+    glassEffect: true,
+    realBlur: true,
+    blurRadius: 10,
+    barRadius: 16,
     bgColor: '#0f1014',
     bgOpacity: 0.68,
     showOutline: true,
@@ -81,6 +86,13 @@ let overlayState = {
     shadowStrength: 0.65,
     textGlow: false,
     textOutline: false,
+    showSpectrum: true,
+    spectrumStyle: 'pill',
+    spectrumBars: 7,
+    spectrumGain: 1.35,
+    spectrumColor: '#ffffff',
+    lyricsBg: false,
+    lyricsBgOpacity: 0.45,
     showControls: true,
     resetPosToken: 0,
   },
@@ -93,7 +105,11 @@ let serverLyricsState = {
   offsetSec: 0,
 };
 
+let audioBridgeHibernated = false;
+
 function startAudioBridge() {
+  if (audioBridgeHibernated) return;
+  if (audioProc && !audioProc.killed && audioProc.exitCode === null) return;
   if (!fs.existsSync(AUDIO_BRIDGE_EXE)) return;
   audioProc = spawn(AUDIO_BRIDGE_EXE, [], {
     cwd: WORKSPACE_DIR,
@@ -101,9 +117,39 @@ function startAudioBridge() {
     windowsHide: true,
   });
   audioProc.on('exit', () => {
-    setTimeout(startAudioBridge, 2500);
+    audioProc = null;
+    if (!audioBridgeHibernated) {
+      setTimeout(startAudioBridge, 2500);
+    }
   });
 }
+
+function stopAudioBridgeForHibernation() {
+  audioBridgeHibernated = true;
+  if (audioProc && !audioProc.killed) {
+    try {
+      audioProc.kill();
+    } catch (_) {}
+  }
+  audioProc = null;
+}
+
+function wakeAudioBridgeIfNeeded() {
+  if (audioBridgeHibernated) {
+    audioBridgeHibernated = false;
+    startAudioBridge();
+  }
+}
+
+setInterval(() => {
+  const studioActive = Date.now() - lastStudioHeartbeatAt < 8000;
+  const overlayNeedsAudio = isOverlayRunning() && overlayState.config.showSpectrum === true;
+  if (!studioActive && !overlayNeedsAudio) {
+    if (!audioBridgeHibernated) stopAudioBridgeForHibernation();
+  } else {
+    wakeAudioBridgeIfNeeded();
+  }
+}, 4000);
 
 function startSmtcWorker() {
   smtcProc = spawn(
@@ -1190,8 +1236,13 @@ async function handleRequest(req, res) {
       `show_prev_next=${cfg.showPrevNext !== false ? 1 : 0}`,
       `dof_blur=${cfg.dofBlur !== false ? 1 : 0}`,
       `lyrics_style=${cleanLine(cfg.lyricsStyle || 'cinema')}`,
+      `anim_style=${cleanLine(cfg.animStyle || 'cobra')}`,
       `click_through=${cfg.clickThrough === true ? 1 : 0}`,
       `show_bg=${cfg.showBg !== false ? 1 : 0}`,
+      `glass_effect=${cfg.glassEffect !== false ? 1 : 0}`,
+      `real_blur=${cfg.realBlur !== false ? 1 : 0}`,
+      `blur_radius=${Math.round(Number(cfg.blurRadius ?? 10))}`,
+      `bar_radius=${Math.round(Number(cfg.barRadius ?? 16))}`,
       `bg_color=${cleanLine(cfg.bgColor || '#0f1014')}`,
       `bg_opacity=${Number(cfg.bgOpacity ?? 0.68).toFixed(2)}`,
       `show_outline=${cfg.showOutline !== false ? 1 : 0}`,
@@ -1202,6 +1253,13 @@ async function handleRequest(req, res) {
       `shadow_strength=${Number(cfg.shadowStrength ?? 0.65).toFixed(2)}`,
       `text_glow=${cfg.textGlow === true ? 1 : 0}`,
       `text_outline=${cfg.textOutline === true ? 1 : 0}`,
+      `show_spectrum=${cfg.showSpectrum !== false ? 1 : 0}`,
+      `spectrum_style=${cleanLine(cfg.spectrumStyle || 'pill')}`,
+      `spectrum_bars=${Math.round(Number(cfg.spectrumBars ?? 7))}`,
+      `spectrum_gain=${Number(cfg.spectrumGain ?? 1.35).toFixed(2)}`,
+      `spectrum_color=${cleanLine(cfg.spectrumColor || '#ffffff')}`,
+      `lyrics_bg=${cfg.lyricsBg === true ? 1 : 0}`,
+      `lyrics_bg_opacity=${Number(cfg.lyricsBgOpacity ?? 0.45).toFixed(2)}`,
       `show_controls=${cfg.showControls !== false ? 1 : 0}`,
       `reset_pos_token=${Number(cfg.resetPosToken || 0)}`,
     ].join('\n');
