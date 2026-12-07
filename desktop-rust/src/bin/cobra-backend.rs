@@ -398,6 +398,10 @@ struct AppState {
     audio_proc: Mutex<Option<Child>>,
     overlay_proc: Mutex<Option<Child>>,
     smtc_stdin: Mutex<Option<ChildStdin>>,
+    ad_active: AtomicBool,
+    ad_skippable: AtomicBool,
+    ad_skip_requested: AtomicBool,
+    ad_updated_ms: AtomicU64,
 }
 
 // --- Text & Lyrics Parsing ---
@@ -1734,6 +1738,14 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                 pos + elapsed
             };
         }
+        let (ad_active, ad_skippable) = if now_ms().saturating_sub(state.ad_updated_ms.load(Ordering::Relaxed)) < 4500 {
+            (
+                state.ad_active.load(Ordering::Relaxed),
+                state.ad_skippable.load(Ordering::Relaxed),
+            )
+        } else {
+            (false, false)
+        };
         let body = serde_json::to_vec(&json!({
             "active": m.active,
             "title": m.title,
@@ -1748,9 +1760,23 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             "hasCover": !m.cover.is_empty(),
             "scope": scope,
             "sessions": m.sessions,
+            "adActive": ad_active,
+            "adSkippable": ad_skippable,
         }))
         .unwrap_or_default();
         send_http(&mut s, "200 OK", "application/json; charset=utf-8", &body);
+        return;
+    }
+
+    if pathname.ends_with("/api/yt-ad") {
+        let active = query.get("active").map(|s| s == "1" || s == "true").unwrap_or(false);
+        let skippable = query.get("skippable").map(|s| s == "1" || s == "true").unwrap_or(false);
+        state.ad_active.store(active, Ordering::Relaxed);
+        state.ad_skippable.store(active && skippable, Ordering::Relaxed);
+        state.ad_updated_ms.store(now_ms(), Ordering::Relaxed);
+        let skip = state.ad_skip_requested.swap(false, Ordering::Relaxed);
+        let body = serde_json::to_vec(&json!({ "ok": true, "skip": skip })).unwrap_or_default();
+        send_http(&mut s, "200 OK", "application/json", &body);
         return;
     }
 
@@ -1795,6 +1821,9 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         } else if cmd == "toggle_clickthrough" {
             let mut ov = state.overlay.lock().unwrap();
             ov.config.click_through = !ov.config.click_through;
+            ok = true;
+        } else if cmd == "skip_ad" {
+            state.ad_skip_requested.store(true, Ordering::Relaxed);
             ok = true;
         } else if cmd == "seek" {
             if let Ok(sec) = pos.parse::<f64>() {
@@ -2000,6 +2029,16 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             format!("lyrics_bg_opacity={:.2}", cfg.lyrics_bg_opacity),
             format!("show_controls={}", b(cfg.show_controls)),
             format!("reset_pos_token={}", cfg.reset_pos_token),
+            format!(
+                "ad_active={}",
+                b(now_ms().saturating_sub(state.ad_updated_ms.load(Ordering::Relaxed)) < 4500
+                    && state.ad_active.load(Ordering::Relaxed))
+            ),
+            format!(
+                "ad_skippable={}",
+                b(now_ms().saturating_sub(state.ad_updated_ms.load(Ordering::Relaxed)) < 4500
+                    && state.ad_skippable.load(Ordering::Relaxed))
+            ),
         ]
         .join("\n");
         send_http(&mut s, "200 OK", "text/plain; charset=utf-8", payload.as_bytes());
@@ -2065,6 +2104,10 @@ fn main() {
         audio_proc: Mutex::new(None),
         overlay_proc: Mutex::new(None),
         smtc_stdin: Mutex::new(None),
+        ad_active: AtomicBool::new(false),
+        ad_skippable: AtomicBool::new(false),
+        ad_skip_requested: AtomicBool::new(false),
+        ad_updated_ms: AtomicU64::new(0),
     });
 
     start_audio_bridge(&state);

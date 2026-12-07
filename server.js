@@ -38,6 +38,7 @@ let overlayProc = null;
 let lastStudioHeartbeatAt = Date.now();
 let mediaScope = 'music';
 let latestSessions = [];
+let ytAdState = { active: false, skippable: false, skipRequested: false, updatedAt: 0 };
 const lyricsCache = new Map();
 const LYRICS_CACHE_MAX = 100;
 const inFlightLyrics = new Map();
@@ -1010,8 +1011,23 @@ async function handleRequest(req, res) {
         hasCover: Boolean(latestMedia.cover),
         scope: mediaScope,
         sessions: latestSessions,
+        adActive: Date.now() - ytAdState.updatedAt < 4500 ? ytAdState.active : false,
+        adSkippable: Date.now() - ytAdState.updatedAt < 4500 ? ytAdState.skippable : false,
       })
     );
+    return;
+  }
+
+  if (pathname.endsWith('/api/yt-ad')) {
+    const active = parsedUrl.searchParams.get('active') === '1';
+    const skippable = parsedUrl.searchParams.get('skippable') === '1';
+    ytAdState.active = active;
+    ytAdState.skippable = active && skippable;
+    ytAdState.updatedAt = Date.now();
+    const skip = ytAdState.skipRequested;
+    ytAdState.skipRequested = false;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, skip }));
     return;
   }
 
@@ -1051,6 +1067,9 @@ async function handleRequest(req, res) {
       ok = sendSmtcCommand(cmd);
     } else if (cmd === 'toggle_clickthrough') {
       overlayState.config.clickThrough = !overlayState.config.clickThrough;
+      ok = true;
+    } else if (cmd === 'skip_ad') {
+      ytAdState.skipRequested = true;
       ok = true;
     } else if (cmd === 'seek') {
       const sec = parseFloat(pos);
@@ -1328,6 +1347,8 @@ async function handleRequest(req, res) {
       `lyrics_bg_opacity=${Number(cfg.lyricsBgOpacity ?? 0.45).toFixed(2)}`,
       `show_controls=${cfg.showControls !== false ? 1 : 0}`,
       `reset_pos_token=${Number(cfg.resetPosToken || 0)}`,
+      `ad_active=${Date.now() - ytAdState.updatedAt < 4500 && ytAdState.active ? 1 : 0}`,
+      `ad_skippable=${Date.now() - ytAdState.updatedAt < 4500 && ytAdState.skippable ? 1 : 0}`,
     ].join('\n');
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(payload);

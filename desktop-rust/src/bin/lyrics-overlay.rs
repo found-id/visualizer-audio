@@ -365,7 +365,7 @@ extern "system" {
 }
 
 #[cfg(target_os = "windows")]
-fn is_cursor_in_bar(hwnd: isize, bar_rect: Rect, ppp: f32) -> bool {
+fn is_cursor_in_rects(hwnd: isize, r1: Option<Rect>, r2: Option<Rect>, ppp: f32) -> bool {
     if hwnd == 0 {
         return true;
     }
@@ -376,18 +376,21 @@ fn is_cursor_in_bar(hwnd: isize, bar_rect: Rect, ppp: f32) -> bool {
             return true;
         }
         let pad = 6.0;
-        let l = wr.left as f32 + (bar_rect.min.x - pad) * ppp;
-        let t = wr.top as f32 + (bar_rect.min.y - pad) * ppp;
-        let r = wr.left as f32 + (bar_rect.max.x + pad) * ppp;
-        let b = wr.top as f32 + (bar_rect.max.y + pad) * ppp;
         let px = pt.x as f32;
         let py = pt.y as f32;
-        px >= l && px <= r && py >= t && py <= b
+        let hit = |rect: Rect| {
+            let l = wr.left as f32 + (rect.min.x - pad) * ppp;
+            let t = wr.top as f32 + (rect.min.y - pad) * ppp;
+            let r = wr.left as f32 + (rect.max.x + pad) * ppp;
+            let b = wr.top as f32 + (rect.max.y + pad) * ppp;
+            px >= l && px <= r && py >= t && py <= b
+        };
+        r1.map(hit).unwrap_or(false) || r2.map(hit).unwrap_or(false)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn is_cursor_in_bar(_hwnd: isize, _bar_rect: Rect, _ppp: f32) -> bool {
+fn is_cursor_in_rects(_hwnd: isize, _r1: Option<Rect>, _r2: Option<Rect>, _ppp: f32) -> bool {
     true
 }
 
@@ -526,6 +529,8 @@ struct OverlayFeed {
     lyrics_bg_opacity: f32,
     show_controls: bool,
     reset_pos_token: u64,
+    ad_active: bool,
+    ad_skippable: bool,
 }
 
 impl Default for OverlayFeed {
@@ -575,6 +580,8 @@ impl Default for OverlayFeed {
             lyrics_bg_opacity: 0.45,
             show_controls: true,
             reset_pos_token: 0,
+            ad_active: false,
+            ad_skippable: false,
         }
     }
 }
@@ -827,6 +834,8 @@ fn fetch_overlay_feed() -> Option<OverlayFeed> {
                 "lyrics_bg_opacity" => feed.lyrics_bg_opacity = v.parse::<f32>().unwrap_or(0.45).clamp(0.0, 1.0),
                 "show_controls" => feed.show_controls = v == "1",
                 "reset_pos_token" => feed.reset_pos_token = v.parse::<u64>().unwrap_or(0),
+                "ad_active" => feed.ad_active = v == "1",
+                "ad_skippable" => feed.ad_skippable = v == "1",
                 "words" => {
                     feed.words.clear();
                     if !v.is_empty() {
@@ -1194,7 +1203,7 @@ struct LyricsOverlayApp {
     bass_targets: Arc<Mutex<[f32; 12]>>,
     bass_levels: [f32; 12],
     hidden_by_hotkey: Arc<AtomicBool>,
-    bar_hit_rect: Arc<Mutex<Option<(Rect, f32)>>>,
+    bar_hit_rect: Arc<Mutex<(Option<Rect>, Option<Rect>, f32)>>,
     cover_tex: Option<TextureHandle>,
     loaded_cover_ver: u64,
     backdrop_tex: Option<TextureHandle>,
@@ -1223,7 +1232,7 @@ impl LyricsOverlayApp {
         state: Arc<Mutex<OverlayFeed>>,
         cover_rgba: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
         hidden_by_hotkey: Arc<AtomicBool>,
-        bar_hit_rect: Arc<Mutex<Option<(Rect, f32)>>>,
+        bar_hit_rect: Arc<Mutex<(Option<Rect>, Option<Rect>, f32)>>,
         bass_targets: Arc<Mutex<[f32; 12]>>,
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -1387,10 +1396,11 @@ impl eframe::App for LyricsOverlayApp {
         let est_extra_lines = ((est_curr_chars / est_chars_per_line).ceil() - 1.0).clamp(0.0, 2.0);
         let extra_h = est_extra_lines * (26.0 * feed.scale);
         let pn_h = if feed.show_prev_next { 44.0 } else { 0.0 };
+        let ad_h = if feed.ad_skippable { 34.0 } else { 0.0 };
         let win_h = if feed.show_controls {
-            (132.0 + pn_h + 28.0 * feed.scale + extra_h).clamp(156.0, 340.0)
+            (132.0 + pn_h + ad_h + 28.0 * feed.scale + extra_h).clamp(156.0, 360.0)
         } else {
-            (72.0 + pn_h + 28.0 * feed.scale + extra_h).clamp(108.0, 270.0)
+            (72.0 + pn_h + ad_h + 28.0 * feed.scale + extra_h).clamp(108.0, 290.0)
         };
         let target_win_size = Vec2::new(win_w, win_h);
 
@@ -1428,6 +1438,8 @@ impl eframe::App for LyricsOverlayApp {
                 let op = feed.opacity;
 
                 let mut lyr_top_anchor = rect.top() + 18.0;
+                let mut cur_bar_hit: Option<Rect> = None;
+                let mut cur_ad_hit: Option<Rect> = None;
 
                 // 1. Draggable & Clickable Control Center Pill
                 if feed.show_controls {
@@ -1437,7 +1449,7 @@ impl eframe::App for LyricsOverlayApp {
                         Pos2::new(cx, rect.top() + 33.0),
                         Vec2::new(bar_w, bar_h),
                     );
-                    *self.bar_hit_rect.lock().unwrap() = Some((bar_rect, ctx.pixels_per_point()));
+                    cur_bar_hit = Some(bar_rect);
                     lyr_top_anchor = bar_rect.bottom() + 14.0;
 
                     let bar_rad = Rounding::same(feed.bar_radius.clamp(4.0, 28.0));
@@ -1984,6 +1996,48 @@ impl eframe::App for LyricsOverlayApp {
                     plain_curr_galley = Some((galley, col, glow_col));
                 }
 
+                // 1b. Clickable "Lewati Iklan" pill when YouTube/YTM ad is skippable
+                if feed.ad_skippable {
+                    let ad_rect = Rect::from_center_size(
+                        Pos2::new(cx, lyr_top_anchor + 13.0),
+                        Vec2::new(124.0, 26.0),
+                    );
+                    cur_ad_hit = Some(ad_rect);
+                    let ad_resp = ui.interact(ad_rect, ui.id().with("skip_ad_btn"), Sense::click());
+                    let hovered = ad_resp.hovered();
+                    if hovered {
+                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let bg_col = if hovered {
+                        Color32::from_rgba_unmultiplied(125, 211, 252, (235.0 * op) as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(20, 22, 28, (220.0 * op) as u8)
+                    };
+                    let fg_col = if hovered {
+                        Color32::from_rgb(15, 16, 20)
+                    } else {
+                        Color32::WHITE
+                    };
+                    painter.rect_filled(ad_rect, Rounding::same(13.0), bg_col);
+                    painter.rect_stroke(
+                        ad_rect,
+                        Rounding::same(13.0),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(125, 211, 252, (190.0 * op) as u8)),
+                    );
+                    painter.text(
+                        ad_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Lewati Iklan >>",
+                        bold_font(12.0),
+                        fg_col,
+                    );
+                    if ad_resp.clicked() {
+                        send_media_cmd("skip_ad");
+                    }
+                    lyr_top_anchor += 34.0;
+                }
+                *self.bar_hit_rect.lock().unwrap() = (cur_bar_hit, cur_ad_hit, ctx.pixels_per_point());
+
                 let base_curr_h = row_count as f32 * base_row_h
                     + (row_count.saturating_sub(1) as f32) * row_gap;
                 let lyr_center_y = lyr_top_anchor
@@ -2206,7 +2260,7 @@ fn main() {
     let cover_bg = Arc::clone(&cover_rgba);
     let hidden_flag = Arc::new(AtomicBool::new(false));
     let hidden_bg = Arc::clone(&hidden_flag);
-    let bar_hit_rect = Arc::new(Mutex::new(None::<(Rect, f32)>));
+    let bar_hit_rect = Arc::new(Mutex::new((None::<Rect>, None::<Rect>, 1.0_f32)));
     let bar_hit_bg = Arc::clone(&bar_hit_rect);
     let bass_targets = Arc::new(Mutex::new([0.0_f32; 12]));
     let bass_bg = Arc::clone(&bass_targets);
@@ -2250,9 +2304,14 @@ fn main() {
                     was_hotkey_down = hk_down;
 
                     // Global hotkey check for click-through toggle
-                    let (ct_hotkey, cur_ct, cur_show_controls) = {
+                    let (ct_hotkey, cur_ct, cur_show_controls, cur_ad_skip) = {
                         let g = state_bg.lock().unwrap();
-                        (g.click_through_hotkey.clone(), g.click_through, g.show_controls)
+                        (
+                            g.click_through_hotkey.clone(),
+                            g.click_through,
+                            g.show_controls,
+                            g.ad_skippable,
+                        )
                     };
                     let ct_down = is_custom_hotkey_down(&ct_hotkey);
                     if ct_down && !was_ct_hotkey_down {
@@ -2301,15 +2360,16 @@ fn main() {
                     }
 
                     let is_hidden = hidden_bg.load(Ordering::Relaxed);
-                    // Smart selective hit-testing: pass clicks through to the game everywhere outside the control bar
-                    let want_passthrough = if is_hidden || cur_ct || !cur_show_controls {
+                    // Smart selective hit-testing: pass clicks through to the game everywhere outside the control bar / skip-ad pill
+                    let want_passthrough = if is_hidden || cur_ct || (!cur_show_controls && !cur_ad_skip) {
                         true
                     } else {
                         if cached_hwnd == 0 {
                             cached_hwnd = backdrop_blur::find_overlay_hwnd();
                         }
-                        if let Some((bar_rect, ppp)) = *bar_hit_bg.lock().unwrap() {
-                            !is_cursor_in_bar(cached_hwnd, bar_rect, ppp)
+                        let (r1, r2, ppp) = *bar_hit_bg.lock().unwrap();
+                        if r1.is_some() || r2.is_some() {
+                            !is_cursor_in_rects(cached_hwnd, r1, r2, ppp)
                         } else {
                             false
                         }
@@ -2328,10 +2388,10 @@ fn main() {
                         }
                     }
 
-                    // Adaptive polling: 35ms when spectrum is enabled, 90ms when playing without spectrum, 220ms/300ms paused/hidden
+                    // Adaptive polling: 35ms when spectrum or skip-ad button is active, 90ms when playing, 220ms/300ms paused/hidden
                     let sleep_ms = if is_hidden {
                         300
-                    } else if want_spectrum {
+                    } else if want_spectrum || cur_ad_skip {
                         35
                     } else if !is_playing {
                         220

@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Cobra Audio - YouTube Ad Skip Bridge",
+  "version": "1.0.0",
+  "description": "Menampilkan tombol Lewati Iklan YouTube/YouTube Music di Cobra Audio Studio & Game Overlay.",
+  "host_permissions": [
+    "http://127.0.0.1:19847/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -59,6 +59,7 @@
   const btnLyricsCinemaToggle = document.getElementById('btn-lyrics-cinema-toggle');
   const btnGameOverlay = document.getElementById('btn-game-overlay');
   const btnHudOverlay = document.getElementById('btn-hud-overlay');
+  const btnSkipAd = document.getElementById('btn-skip-ad');
   const btnVisPower = document.getElementById('btn-vis-power');
   const visEnabledToggle = document.getElementById('vis-enabled-toggle');
   const overlayPosSelect = document.getElementById('overlay-pos-select');
@@ -1296,6 +1297,11 @@
       if (!res.ok) return;
       const data = await res.json();
       syncMediaScopeOptions(data.sessions || [], data.scope);
+      if (btnSkipAd) {
+        const canSkipAd = Boolean(data.adActive && data.adSkippable);
+        btnSkipAd.classList.toggle('hidden', !canSkipAd);
+        if (!canSkipAd) btnSkipAd.disabled = false;
+      }
       if (!data.active) {
         currentMedia.active = false;
         playerTitle.textContent = 'Tidak ada media aktif';
@@ -3654,6 +3660,15 @@
     emptyState.classList.toggle('hidden');
     scheduleHudAutoHide();
   });
+  if (btnSkipAd) {
+    btnSkipAd.addEventListener('click', async () => {
+      btnSkipAd.disabled = true;
+      await sendMediaControl('skip_ad');
+      setTimeout(() => {
+        if (btnSkipAd) btnSkipAd.disabled = false;
+      }, 900);
+    });
+  }
 
   btnTogglePanel.addEventListener('click', toggleStudioPanel);
   btnClosePanel.addEventListener('click', () => studioPanel.classList.add('hidden'));
