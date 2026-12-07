@@ -55,8 +55,21 @@ fn main() {
     {
         let mut guard = shared.lock().unwrap();
         guard.sample_rate = sample_rate;
-        guard.device_name = dev_name;
+        guard.device_name = dev_name.clone();
     }
+
+    // Watch for Windows default output device changes (e.g. Bluetooth headset connected/disconnected)
+    let initial_dev_name = dev_name;
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_millis(2500));
+        if let Some(cur_dev) = cpal::default_host().default_output_device() {
+            if let Ok(cur_name) = cur_dev.name() {
+                if cur_name != initial_dev_name {
+                    std::process::exit(0);
+                }
+            }
+        }
+    });
 
     let err_fn = |err| eprintln!("Stream error: {err}");
     let stream_shared = Arc::clone(&shared);
