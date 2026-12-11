@@ -225,6 +225,7 @@ struct OverlayConfig {
     spectrum_gain: f64,
     spectrum_color: String,
     lyrics_bg: bool,
+    lyrics_bg_mode: String,
     lyrics_bg_opacity: f64,
     show_controls: bool,
     reset_pos_token: u64,
@@ -240,7 +241,7 @@ impl Default for OverlayConfig {
             show_prev_next: true,
             dof_blur: true,
             lyrics_style: "cinema".into(),
-            anim_style: "cobra".into(),
+            anim_style: "apple".into(),
             click_through: false,
             click_through_hotkey: "Alt+T".into(),
             show_bg: true,
@@ -264,6 +265,7 @@ impl Default for OverlayConfig {
             spectrum_gain: 1.35,
             spectrum_color: "#ffffff".into(),
             lyrics_bg: false,
+            lyrics_bg_mode: "feather".into(),
             lyrics_bg_opacity: 0.45,
             show_controls: true,
             reset_pos_token: 0,
@@ -282,8 +284,10 @@ struct OverlayState {
     artist: String,
     prev: String,
     curr: String,
+    curr2: String,
     next: String,
     words: Vec<OverlayWord>,
+    words2: Vec<OverlayWord>,
     progress: f64,
     updated_at: u64,
     from_client: bool,
@@ -301,8 +305,10 @@ impl Default for OverlayState {
             artist: String::new(),
             prev: String::new(),
             curr: "♪ Menunggu musik...".into(),
+            curr2: String::new(),
             next: String::new(),
             words: Vec::new(),
+            words2: Vec::new(),
             progress: 0.0,
             updated_at: 0,
             from_client: false,
@@ -390,7 +396,6 @@ struct AppState {
     overlay: Mutex<OverlayState>,
     server_lyrics: Mutex<ServerLyricsState>,
     lyrics_cache: Mutex<LyricsCache>,
-    in_flight_lyrics: Mutex<HashSet<String>>,
     media_scope: Mutex<String>,
     cached_cover_rgba: Mutex<(u64, Vec<u8>)>,
     last_studio_heartbeat_ms: AtomicU64,
@@ -934,6 +939,38 @@ fn http_get_json(url: &str, extra_headers: &[(&str, &str)], timeout_ms: u64) -> 
     resp.into_json::<Value>().ok()
 }
 
+fn fetch_boidu_better_lyrics(meta: &TrackMeta, target_dur: f64) -> Option<LyricsCandidate> {
+    let mut url = format!("https://lyrics-api.boidu.dev/getLyrics?s={}", enc(&meta.clean_title));
+    if !meta.clean_artist.is_empty() {
+        url.push_str(&format!("&a={}", enc(&meta.clean_artist)));
+    }
+    if target_dur > 0.0 {
+        url.push_str(&format!("&d={}", target_dur.round() as i64));
+    }
+    let json = http_get_json(&url, &[], 3500)?;
+    let ttml = json.get("ttml").and_then(|v| v.as_str())?;
+    let lines = parse_ttml_to_lines(ttml);
+    if lines.is_empty() {
+        return None;
+    }
+    let has_word = lines.iter().any(|l| l.words.is_some());
+    let plain = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    Some(LyricsCandidate {
+        source: "Unison (Better Lyrics)".into(),
+        format: "ttml".into(),
+        track_name: meta.clean_title.clone(),
+        artist_name: meta.clean_artist.clone(),
+        duration: target_dur,
+        synced: true,
+        rich_sync: has_word,
+        synced_lyrics: String::new(),
+        ttml_lyrics: ttml.to_string(),
+        parsed_lines: Some(lines),
+        plain_lyrics: plain,
+        score: 0,
+    })
+}
+
 fn fetch_unison(meta: &TrackMeta, target_dur: f64) -> Option<LyricsCandidate> {
     let mut url = format!("https://unison.betterlyrics.org/lyrics?song={}", enc(&meta.clean_title));
     if !meta.clean_artist.is_empty() {
@@ -1222,14 +1259,19 @@ fn find_best_lyrics(
         }
     }
 
-    let (mut unison_cand, mut lrclib_list, mut kugou_list) = (None, Vec::new(), Vec::new());
+    let (mut boidu_cand, mut unison_cand, mut lrclib_list, mut kugou_list) =
+        (None, None, Vec::new(), Vec::new());
     thread::scope(|s| {
+        s.spawn(|| boidu_cand = fetch_boidu_better_lyrics(&meta, duration));
         s.spawn(|| unison_cand = fetch_unison(&meta, duration));
         s.spawn(|| lrclib_list = fetch_lrclib(&meta, duration));
         s.spawn(|| kugou_list = fetch_kugou(&meta, duration));
     });
 
     let mut all = Vec::new();
+    if let Some(b) = boidu_cand {
+        all.push(b);
+    }
     if let Some(u) = unison_cand {
         all.push(u);
     }
@@ -1392,14 +1434,17 @@ fn sync_server_overlay_fallback(state: &Arc<AppState>) {
     }
     let media = state.media.lock().unwrap().clone();
     if !media.active || media.title.is_empty() {
+        let mut ov = state.overlay.lock().unwrap();
+        ov.active = false;
+        ov.playing = false;
+        ov.prev.clear();
+        ov.curr = "♪ Menunggu musik...".into();
+        ov.curr2.clear();
+        ov.next.clear();
+        ov.words.clear();
+        ov.words2.clear();
+        ov.loading = false;
         return;
-    }
-    {
-        let ov = state.overlay.lock().unwrap();
-        let hb_recent = now_ms().saturating_sub(state.last_studio_heartbeat_ms.load(Ordering::Relaxed)) < 3500;
-        if ov.from_client && (now_ms().saturating_sub(ov.updated_at) < 1800 || hb_recent) {
-            return;
-        }
     }
 
     let need_fetch = {
@@ -1495,22 +1540,64 @@ fn sync_server_overlay_fallback(state: &Arc<AppState>) {
                 .collect();
         } else {
             let split: Vec<&str> = line.text.split_whitespace().collect();
-            let active_dur = (line.end_time - line.time)
+            let line_span = (line.end_time - line.time).max(0.8);
+            let active_dur = line_span
                 .min(split.len() as f64 * 0.42 + 0.6)
                 .max(0.9);
-            let prog = ((t - line.time) / active_dur).clamp(0.0, 0.999);
-            let w_idx = (prog * split.len() as f64).floor() as usize;
-            ov.words = split
-                .iter()
-                .enumerate()
-                .map(|(wi, w)| OverlayWord {
-                    text: (*w).to_string(),
-                    state: if wi < w_idx { 1 } else if wi == w_idx { 2 } else { 0 },
-                })
-                .collect();
+            let raw_prog = (t - line.time) / active_dur;
+            if raw_prog >= 1.0 {
+                // Line finished: mark all words spoken so last word settles cleanly
+                ov.words = split
+                    .iter()
+                    .map(|w| OverlayWord {
+                        text: (*w).to_string(),
+                        state: 1,
+                    })
+                    .collect();
+            } else {
+                let prog = raw_prog.clamp(0.0, 0.999);
+                let w_idx = (prog * split.len() as f64).floor() as usize;
+                ov.words = split
+                    .iter()
+                    .enumerate()
+                    .map(|(wi, w)| OverlayWord {
+                        text: (*w).to_string(),
+                        state: if wi < w_idx { 1 } else if wi == w_idx { 2 } else { 0 },
+                    })
+                    .collect();
+            }
+        }
+
+        // Duet / overlapping second active line support
+        let mut duet_idx: Option<usize> = None;
+        for (i, l) in lines.iter().enumerate() {
+            if i != idx as usize && l.time <= t && t < l.end_time {
+                duet_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(di) = duet_idx {
+            let dline = &lines[di];
+            ov.curr2 = dline.text.clone();
+            if let Some(ref ws) = dline.words {
+                ov.words2 = ws
+                    .iter()
+                    .map(|w| OverlayWord {
+                        text: w.text.clone(),
+                        state: if t >= w.end { 1 } else if t >= w.start { 2 } else { 0 },
+                    })
+                    .collect();
+            } else {
+                ov.words2.clear();
+            }
+        } else {
+            ov.curr2.clear();
+            ov.words2.clear();
         }
     } else {
         ov.words.clear();
+        ov.curr2.clear();
+        ov.words2.clear();
     }
 }
 
@@ -1887,34 +1974,14 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             if let Ok(p) = serde_json::from_slice::<Value>(&body_bytes) {
                 if let Some(cfg_val) = p.get("config") {
                     if let Ok(cfg) = serde_json::from_value::<OverlayConfig>(cfg_val.clone()) {
-                        state.overlay.lock().unwrap().config = cfg;
+                        state.overlay.lock().unwrap().config = cfg.clone();
+                        if let Ok(cfg_bytes) = serde_json::to_vec_pretty(&cfg) {
+                            let _ = fs::write(state.workspace.join(".overlay-config.json"), cfg_bytes);
+                        }
                     }
                 }
                 if let Some(off) = p.get("offsetSec").and_then(|v| v.as_f64()) {
                     state.server_lyrics.lock().unwrap().offset_sec = off;
-                }
-                if p.get("curr").is_some() {
-                    let req_tk = p.get("trackKey").and_then(|v| v.as_str()).unwrap_or("");
-                    let auth_tk = state.media.lock().unwrap().track_key.clone();
-                    let stale = !req_tk.is_empty() && !auth_tk.is_empty() && req_tk != auth_tk;
-                    if !stale {
-                        let mut ov = state.overlay.lock().unwrap();
-                        ov.active = p.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
-                        ov.playing = p.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
-                        ov.loading = p.get("loading").and_then(|v| v.as_bool()).unwrap_or(false);
-                        ov.track_key = if !req_tk.is_empty() { req_tk.to_string() } else { auth_tk };
-                        ov.title = p.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ov.artist = p.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ov.prev = p.get("prev").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ov.curr = p.get("curr").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ov.next = p.get("next").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        ov.words = p
-                            .get("words")
-                            .and_then(|w| serde_json::from_value::<Vec<OverlayWord>>(w.clone()).ok())
-                            .unwrap_or_default();
-                        ov.from_client = true;
-                        ov.updated_at = now_ms();
-                    }
                 }
             }
             let body = serde_json::to_vec(&json!({ "ok": true, "running": is_overlay_running(state) })).unwrap_or_default();
@@ -1978,6 +2045,12 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             .map(|w| format!("{}\x1f{}", clean_line(&w.text).replace('\x1f', ""), w.state))
             .collect::<Vec<_>>()
             .join("\t");
+        let words2_enc = ov
+            .words2
+            .iter()
+            .map(|w| format!("{}\x1f{}", clean_line(&w.text).replace('\x1f', ""), w.state))
+            .collect::<Vec<_>>()
+            .join("\t");
         let auth_active = m.active || ov.active;
         let auth_playing = if m.active { m.status == "Playing" } else { ov.playing };
         let auth_title = if m.active && !m.title.is_empty() { &m.title } else { &ov.title };
@@ -1993,8 +2066,10 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             format!("cover_version={}", cov_ver),
             format!("prev={}", clean_line(&ov.prev)),
             format!("curr={}", clean_line(&ov.curr)),
+            format!("curr2={}", clean_line(&ov.curr2)),
             format!("next={}", clean_line(&ov.next)),
             format!("words={}", words_enc),
+            format!("words2={}", words2_enc),
             format!("pos={}", clean_line(&cfg.pos)),
             format!("bar_w={}", cfg.bar_width.round() as i32),
             format!("scale={:.2}", cfg.scale),
@@ -2026,6 +2101,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             format!("spectrum_gain={:.2}", cfg.spectrum_gain),
             format!("spectrum_color={}", clean_line(&cfg.spectrum_color)),
             format!("lyrics_bg={}", b(cfg.lyrics_bg)),
+            format!("lyrics_bg_mode={}", clean_line(&cfg.lyrics_bg_mode)),
             format!("lyrics_bg_opacity={:.2}", cfg.lyrics_bg_opacity),
             format!("show_controls={}", b(cfg.show_controls)),
             format!("reset_pos_token={}", cfg.reset_pos_token),
@@ -2090,13 +2166,18 @@ fn serve_listener(listener: TcpListener, state: Arc<AppState>) {
 
 fn main() {
     let workspace = find_workspace_dir();
+    let mut initial_overlay = OverlayState::default();
+    if let Ok(bytes) = fs::read(workspace.join(".overlay-config.json")) {
+        if let Ok(cfg) = serde_json::from_slice::<OverlayConfig>(&bytes) {
+            initial_overlay.config = cfg;
+        }
+    }
     let state = Arc::new(AppState {
         workspace,
         media: Mutex::new(MediaState::default()),
-        overlay: Mutex::new(OverlayState::default()),
+        overlay: Mutex::new(initial_overlay),
         server_lyrics: Mutex::new(ServerLyricsState::default()),
         lyrics_cache: Mutex::new(LyricsCache::new()),
-        in_flight_lyrics: Mutex::new(HashSet::new()),
         media_scope: Mutex::new("music".into()),
         cached_cover_rgba: Mutex::new((0, Vec::new())),
         last_studio_heartbeat_ms: AtomicU64::new(now_ms()),
