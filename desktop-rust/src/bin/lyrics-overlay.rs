@@ -654,6 +654,7 @@ struct OverlayFeed {
     prev: String,
     curr: String,
     curr2: String,
+    sub_curr: String,
     next: String,
     words: Vec<WordEntry>,
     words2: Vec<WordEntry>,
@@ -708,6 +709,7 @@ impl Default for OverlayFeed {
             prev: String::new(),
             curr: "Menunggu musik...".to_string(),
             curr2: String::new(),
+            sub_curr: String::new(),
             next: String::new(),
             words: Vec::new(),
             words2: Vec::new(),
@@ -890,6 +892,7 @@ fn fetch_overlay_feed() -> Option<OverlayFeed> {
                 "prev" => feed.prev = v.to_string(),
                 "curr" => feed.curr = v.to_string(),
                 "curr2" => feed.curr2 = v.to_string(),
+                "sub_curr" => feed.sub_curr = v.to_string(),
                 "next" => feed.next = v.to_string(),
                 "pos" => feed.pos = v.to_string(),
                 "bar_w" => feed.bar_width = v.parse::<f32>().unwrap_or(460.0).clamp(320.0, 760.0),
@@ -2831,8 +2834,37 @@ impl eframe::App for LyricsOverlayApp {
                     );
                 }
 
+                if !feed.sub_curr.is_empty() {
+                    let sub_y = lyr_center_y
+                        + base_curr_h * 0.5
+                        + (if !feed.curr2.is_empty() { 34.0 * scale } else { 15.0 * scale })
+                        + line_y_enter * 0.4;
+                    let sub_galley = layout_wrapped_centered(ctx, &feed.sub_curr, reg_font((curr_size * 0.62).max(11.0)), max_text_w);
+                    let ssize = sub_galley.size();
+                    let s_anchor = Pos2::new(cx, sub_y - ssize.y * 0.5);
+                    let s_col = Color32::from_rgba_unmultiplied(
+                        feed.text_color[0],
+                        feed.text_color[1],
+                        feed.text_color[2],
+                        (200.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8,
+                    );
+                    draw_galley_effects(
+                        painter,
+                        s_anchor,
+                        sub_galley,
+                        s_col,
+                        sh_a,
+                        feed.text_outline,
+                        ol_a,
+                        None,
+                    );
+                }
+
                 if feed.show_prev_next && !feed.next.is_empty() {
-                    let next_offset = if !feed.curr2.is_empty() { 24.0 * scale } else { 0.0 };
+                    let mut next_offset = if !feed.curr2.is_empty() { 24.0 * scale } else { 0.0 };
+                    if !feed.sub_curr.is_empty() {
+                        next_offset += 22.0 * scale;
+                    }
                     let next_alpha = if is_dynamic {
                         op * 0.92 * dynamic_e
                     } else if feed.anim_style == "apple" {

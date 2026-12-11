@@ -229,6 +229,8 @@ struct OverlayConfig {
     lyrics_bg_opacity: f64,
     show_controls: bool,
     reset_pos_token: u64,
+    trans_mode: String,
+    trans_lang: String,
 }
 
 impl Default for OverlayConfig {
@@ -269,6 +271,8 @@ impl Default for OverlayConfig {
             lyrics_bg_opacity: 0.45,
             show_controls: true,
             reset_pos_token: 0,
+            trans_mode: "off".into(),
+            trans_lang: "id".into(),
         }
     }
 }
@@ -285,6 +289,7 @@ struct OverlayState {
     prev: String,
     curr: String,
     curr2: String,
+    sub_curr: String,
     next: String,
     words: Vec<OverlayWord>,
     words2: Vec<OverlayWord>,
@@ -306,6 +311,7 @@ impl Default for OverlayState {
             prev: String::new(),
             curr: "♪ Menunggu musik...".into(),
             curr2: String::new(),
+            sub_curr: String::new(),
             next: String::new(),
             words: Vec::new(),
             words2: Vec::new(),
@@ -359,6 +365,10 @@ struct ServerLyricsState {
     fetching: bool,
     lines: Vec<LyricLine>,
     offset_sec: f64,
+    trans_lang: String,
+    romanized: Vec<String>,
+    translated: Vec<String>,
+    translating: bool,
 }
 
 struct LyricsCache {
@@ -396,6 +406,7 @@ struct AppState {
     overlay: Mutex<OverlayState>,
     server_lyrics: Mutex<ServerLyricsState>,
     lyrics_cache: Mutex<LyricsCache>,
+    translation_cache: Mutex<LyricsCache>,
     media_scope: Mutex<String>,
     cached_cover_rgba: Mutex<(u64, Vec<u8>)>,
     last_studio_heartbeat_ms: AtomicU64,
@@ -1336,6 +1347,105 @@ fn find_best_lyrics(
     output
 }
 
+fn has_non_latin(text: &str) -> bool {
+    text.chars().any(|c| {
+        let code = c as u32;
+        c.is_alphabetic() && code > 0x024F && !(0x1E00..=0x1EFF).contains(&code)
+    })
+}
+
+fn split_delimited_lines(raw: &str, expected: usize) -> Vec<String> {
+    let mut parts: Vec<String> = if raw.contains("|||") {
+        raw.split("|||").map(|s| s.trim().to_string()).collect()
+    } else if raw.contains("| | |") {
+        raw.split("| | |").map(|s| s.trim().to_string()).collect()
+    } else {
+        raw.lines().map(|s| s.trim().to_string()).collect()
+    };
+    while parts.len() < expected {
+        parts.push(String::new());
+    }
+    parts.truncate(expected);
+    parts
+}
+
+fn translate_and_romanize_lines(
+    state: &AppState,
+    lines: &[String],
+    target_lang: &str,
+) -> (bool, Vec<String>, Vec<String>) {
+    let any_non_latin = lines.iter().any(|l| has_non_latin(l));
+    if !any_non_latin || lines.is_empty() {
+        return (false, vec![String::new(); lines.len()], vec![String::new(); lines.len()]);
+    }
+    let tl = if target_lang == "en" { "en" } else { "id" };
+    let joined_key = format!("{}|{}", tl, lines.join("\n"));
+    if let Some(cached) = state.translation_cache.lock().unwrap().get(&joined_key) {
+        let rom = serde_json::from_value::<Vec<String>>(cached.get("romanized").cloned().unwrap_or(json!([])))
+            .unwrap_or_default();
+        let tr = serde_json::from_value::<Vec<String>>(cached.get("translated").cloned().unwrap_or(json!([])))
+            .unwrap_or_default();
+        if rom.len() == lines.len() && tr.len() == lines.len() {
+            return (true, rom, tr);
+        }
+    }
+
+    let mut all_rom = Vec::with_capacity(lines.len());
+    let mut all_tr = Vec::with_capacity(lines.len());
+    let mut start = 0usize;
+    while start < lines.len() {
+        let mut end = start;
+        let mut approx_chars = 0usize;
+        while end < lines.len() && (end - start) < 22 {
+            let add_len = lines[end].len() + 5;
+            if end > start && approx_chars + add_len > 950 {
+                break;
+            }
+            approx_chars += add_len;
+            end += 1;
+        }
+        let chunk = &lines[start..end];
+        let chunk_len = chunk.len();
+        let query_text = chunk.join(" ||| ");
+        let url = format!(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t&dt=rm&q={}",
+            tl,
+            enc(&query_text)
+        );
+        let mut tr_buf = String::new();
+        let mut rm_buf = String::new();
+        if let Some(Value::Array(root)) = http_get_json(&url, &[], 5500) {
+            if let Some(Value::Array(segs)) = root.first() {
+                for seg in segs {
+                    if let Some(arr) = seg.as_array() {
+                        if let Some(t) = arr.first().and_then(|v| v.as_str()) {
+                            tr_buf.push_str(t);
+                        }
+                        if let Some(r) = arr.get(3).and_then(|v| v.as_str()) {
+                            if !rm_buf.is_empty() {
+                                rm_buf.push(' ');
+                            }
+                            rm_buf.push_str(r);
+                        }
+                    }
+                }
+            }
+        }
+        let mut tr_parts = split_delimited_lines(&tr_buf, chunk_len);
+        let mut rm_parts = split_delimited_lines(&rm_buf, chunk_len);
+        all_tr.append(&mut tr_parts);
+        all_rom.append(&mut rm_parts);
+        start = end;
+    }
+
+    let val = json!({
+        "romanized": all_rom,
+        "translated": all_tr,
+    });
+    state.translation_cache.lock().unwrap().insert(joined_key, val);
+    (true, all_rom, all_tr)
+}
+
 // --- Process Lifecycle ---
 
 fn start_audio_bridge(state: &Arc<AppState>) {
@@ -1490,10 +1600,43 @@ fn sync_server_overlay_fallback(state: &Arc<AppState>) {
     if media.status == "Playing" {
         live_pos += (now_ms().saturating_sub(media.updated_at_ms)) as f64 / 1000.0;
     }
-    let (lines, offset_sec) = {
-        let sl = state.server_lyrics.lock().unwrap();
-        (sl.lines.clone(), sl.offset_sec)
+    let (lines, offset_sec, trans_mode, trans_lang, cached_rom, cached_tr, need_trans) = {
+        let mut sl = state.server_lyrics.lock().unwrap();
+        let ov_cfg = state.overlay.lock().unwrap().config.clone();
+        let need = ov_cfg.trans_mode != "off"
+            && !sl.lines.is_empty()
+            && !sl.translating
+            && (sl.trans_lang != ov_cfg.trans_lang || sl.translated.len() != sl.lines.len())
+            && sl.lines.iter().any(|l| has_non_latin(&l.text));
+        if need {
+            sl.translating = true;
+            sl.trans_lang = ov_cfg.trans_lang.clone();
+        }
+        (
+            sl.lines.clone(),
+            sl.offset_sec,
+            ov_cfg.trans_mode,
+            ov_cfg.trans_lang,
+            sl.romanized.clone(),
+            sl.translated.clone(),
+            need,
+        )
     };
+    if need_trans {
+        let st = Arc::clone(state);
+        let tk = media.track_key.clone();
+        let tl = trans_lang.clone();
+        let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+        thread::spawn(move || {
+            let (_has_nl, rom, tr) = translate_and_romanize_lines(&st, &texts, &tl);
+            let mut sl = st.server_lyrics.lock().unwrap();
+            if sl.track_key == tk && sl.trans_lang == tl {
+                sl.romanized = rom;
+                sl.translated = tr;
+            }
+            sl.translating = false;
+        });
+    }
     let t = live_pos + offset_sec;
     let mut idx: isize = -1;
     for (i, line) in lines.iter().enumerate() {
@@ -1516,11 +1659,34 @@ fn sync_server_overlay_fallback(state: &Arc<AppState>) {
         String::new()
     };
     ov.curr = if idx >= 0 {
-        lines[idx as usize].text.clone()
+        let orig = &lines[idx as usize].text;
+        let tr = cached_tr.get(idx as usize).map(|s| s.as_str()).unwrap_or("");
+        if trans_mode == "replace" && !tr.is_empty() {
+            tr.to_string()
+        } else {
+            orig.clone()
+        }
     } else if !lines.is_empty() {
         "♪ ...".into()
     } else {
         media.title.clone()
+    };
+    ov.sub_curr = if idx >= 0 && trans_mode != "off" {
+        let rom = cached_rom.get(idx as usize).map(|s| s.as_str()).unwrap_or("");
+        let tr = cached_tr.get(idx as usize).map(|s| s.as_str()).unwrap_or("");
+        match trans_mode.as_str() {
+            "romanized" => rom.to_string(),
+            "translated" => tr.to_string(),
+            "both" => match (rom.is_empty(), tr.is_empty()) {
+                (false, false) => format!("{} • {}", rom, tr),
+                (false, true) => rom.to_string(),
+                (true, false) => tr.to_string(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    } else {
+        String::new()
     };
     ov.next = if idx >= 0 && ((idx + 1) as usize) < lines.len() {
         lines[(idx + 1) as usize].text.clone()
@@ -1945,6 +2111,35 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         return;
     }
 
+    if pathname.ends_with("/api/translate-lyrics") {
+        if method == "POST" {
+            if let Ok(p) = serde_json::from_slice::<Value>(&body_bytes) {
+                let target_lang = p.get("targetLang").and_then(|v| v.as_str()).unwrap_or("id");
+                let lines: Vec<String> = p
+                    .get("lines")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|x| x.as_str().unwrap_or("").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (has_nl, rom, tr) = translate_and_romanize_lines(state, &lines, target_lang);
+                let body = serde_json::to_vec(&json!({
+                    "ok": true,
+                    "hasNonLatin": has_nl,
+                    "romanized": rom,
+                    "translated": tr,
+                }))
+                .unwrap_or_default();
+                send_http(&mut s, "200 OK", "application/json; charset=utf-8", &body);
+                return;
+            }
+        }
+        send_http(&mut s, "400 Bad Request", "application/json", br#"{"ok":false}"#);
+        return;
+    }
+
     if pathname.ends_with("/api/overlay") {
         let action = query.get("action").map(|s| s.as_str()).unwrap_or("status");
         let mut running = is_overlay_running(state);
@@ -2067,6 +2262,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             format!("prev={}", clean_line(&ov.prev)),
             format!("curr={}", clean_line(&ov.curr)),
             format!("curr2={}", clean_line(&ov.curr2)),
+            format!("sub_curr={}", clean_line(&ov.sub_curr)),
             format!("next={}", clean_line(&ov.next)),
             format!("words={}", words_enc),
             format!("words2={}", words2_enc),
@@ -2178,6 +2374,7 @@ fn main() {
         overlay: Mutex::new(initial_overlay),
         server_lyrics: Mutex::new(ServerLyricsState::default()),
         lyrics_cache: Mutex::new(LyricsCache::new()),
+        translation_cache: Mutex::new(LyricsCache::new()),
         media_scope: Mutex::new("music".into()),
         cached_cover_rgba: Mutex::new((0, Vec::new())),
         last_studio_heartbeat_ms: AtomicU64::new(now_ms()),

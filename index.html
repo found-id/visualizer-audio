@@ -33,6 +33,7 @@
   <div id="lyrics-cinema" class="lyrics-cinema hidden">
     <div id="lyric-prev" class="lyric-line-prev"></div>
     <div id="lyric-curr" class="lyric-line-curr">♪ Menunggu lirik...</div>
+    <div id="lyric-subline-cinema" class="lyric-cinema-sub hidden"></div>
     <div id="lyric-next" class="lyric-line-next"></div>
   </div>
 
@@ -100,6 +101,27 @@
             <button id="btn-lyric-offset-minus" class="icon-btn" title="Majukan Lirik -0.5s">-0.5s</button>
             <span id="lyric-offset-val" class="freq-readout">0.0s</span>
             <button id="btn-lyric-offset-plus" class="icon-btn" title="Mundurkan Lirik +0.5s">+0.5s</button>
+          </div>
+        </div>
+        <div class="setting-row" style="margin-top:8px;">
+          <div class="setting-head">
+            <label for="lyric-trans-mode-select">Lirik Non-Latin</label>
+            <select id="lyric-trans-mode-select" class="select-input compact-select">
+              <option value="off" selected>Asli Saja</option>
+              <option value="romanized">Asli + Romanisasi</option>
+              <option value="translated">Asli + Terjemahan</option>
+              <option value="both">Romanisasi + Arti</option>
+              <option value="replace">Terjemahan Saja</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="lyric-trans-lang-select">Bahasa Terjemahan</label>
+            <select id="lyric-trans-lang-select" class="select-input compact-select">
+              <option value="id" selected>Indonesia</option>
+              <option value="en">English</option>
+            </select>
           </div>
         </div>
       </div>
