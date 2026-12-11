@@ -27,3 +27,16 @@ Dokumen ini merangkum arsitektur teknis, alur data real-time, serta optimasi per
 - **Auto-Hibernation**: Saat Cobra Studio di-minimize/ditutup (`> 8 detik`) dan spectrum overlay dimatikan, `server.js` otomatis menghentikan `audio-bridge.exe` dan `app.js` menghentikan *render loop* (`~0%` CPU).
 - **Galley Caching (`lyrics-overlay.rs`)**: Setiap kata lirik hanya di-*shape* 1 kali menggunakan `Color32::PLACEHOLDER` dan `base_w` slot tetap agar tidak menggeser kata di sebelahnya.
 - **Anti-Blink Track Sync**: `/api/overlay-feed` selalu membaca judul/artis langsung dari `latestMedia` SMTC dan langsung me-reset state saat `trackKey` berubah.
+
+---
+
+## 4. Keamanan Jaringan
+- **Loopback only**: `cobra-backend.exe`, `server.js`, dan `audio-bridge.exe` hanya mendengarkan di `127.0.0.1`. Listener lama `0.0.0.0:80` (yang membagikan seluruh `laragon/www` ke jaringan) sudah dihapus.
+- **File statis terbatas**: hanya aset publik di folder ini. Folder bertitik (`.git`, `.desktop-profile` berisi cookie browser, `.overlay-config.json`), `desktop-rust/`, `bin/`, dan `browser-extension/` tidak pernah disajikan.
+- **Origin & Host check**: request dari situs lain (`Origin` asing, `Sec-Fetch-Site: cross-site`) dan Host non-loopback (DNS rebinding) ditolak `403`. CORS hanya memantulkan origin lokal / ekstensi Chrome.
+- **Apache Laragon**: `.htaccess` membatasi folder ini ke `Require local` dan memblokir file privat; `media-bridge.php` menolak klien non-lokal.
+
+## 5. Protokol Audio
+- `GET /stream` (`127.0.0.1:19848`): satu koneksi persisten berisi frame biner ~60 fps — `"CBA1" | sampleRate u32 | nFreq u16 | nWave u16 | freq[] | wave[]` (little endian). Menggantikan ~60 request JSON per detik dari Studio.
+- `GET /low`: 256 byte bin FFT terendah untuk spektrum Game Overlay. Saat hanya overlay yang aktif, bridge cukup menghitung 256 bin dan tidak membuat JSON sama sekali.
+- `GET /` (JSON) dan `GET /bass` tetap ada untuk kompatibilitas.

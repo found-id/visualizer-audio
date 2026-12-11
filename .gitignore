@@ -14,3 +14,7 @@ $RECYCLE.BIN/
 
 # Logs
 *.log
+
+# Runtime state (changes every song / every settings tweak)
+.overlay-config.json
+.overlay-cover.rgba

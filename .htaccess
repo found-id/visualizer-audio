@@ -1,0 +1,17 @@
+# Cobra Audio is a local desktop app. Laragon's Apache listens on every network
+# interface, so without these rules anyone on the same Wi-Fi could download this
+# folder, including .desktop-profile (browser cookies/sessions) and .git.
+
+# 1) Only this computer may open anything here.
+<IfModule mod_authz_core.c>
+    Require local
+</IfModule>
+
+# 2) Even locally, never serve private or build folders/files.
+<IfModule mod_alias.c>
+    RedirectMatch 404 "/\."
+    RedirectMatch 404 "(?i)/(desktop-rust|bin|browser-extension)(/|$)"
+    RedirectMatch 404 "(?i)\.(rs|toml|lock|ps1|md|rgba|exe)$"
+</IfModule>
+
+Options -Indexes

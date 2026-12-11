@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cobra Audio</title>
   <link rel="icon" type="image/png" href="assets/icon.png">
-  <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,900&display=swap">
+  <link rel="preload" href="assets/fonts/Satoshi-Regular.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -350,7 +350,7 @@
 
         <div class="setting-row">
           <div class="setting-head">
-            <label for="min-freq-slider">Min Freq (Hz)</label>
+            <label for="min-freq-slider" title="Nilai negatif = Bass Mirror: sisi kiri spektrum menampilkan ulang bass secara cermin.">Min Freq (Hz)</label>
             <input id="min-freq-num" class="num-input" type="number" step="5" value="0">
           </div>
           <input id="min-freq-slider" type="range" min="-500" max="1000" step="5" value="0">
@@ -802,8 +802,8 @@
     <div id="player-loading-bar" class="player-loading-bar hidden"></div>
     <!-- Left: Now Playing Cover + Title/Artist -->
     <div class="player-track">
-      <div id="cover-thumb-wrap" class="cover-thumb-wrap" title="Klik untuk jadikan Cover sebagai Background">
-        <img id="player-cover" class="player-cover hidden" alt="Cover">
+      <div id="cover-thumb-wrap" class="cover-thumb-wrap" role="button" tabindex="0" aria-label="Jadikan cover sebagai background" title="Klik untuk jadikan Cover sebagai Background">
+        <img id="player-cover" class="player-cover hidden" alt="">
         <div id="player-cover-fallback" class="player-cover-fallback">♪</div>
         <span id="status-dot" class="status-dot"></span>
       </div>
@@ -812,7 +812,7 @@
         <div class="player-sub">
           <span id="player-artist">Putar lagu di Spotify / Browser</span>
           <span class="dot-sep">•</span>
-          <span id="status-text" class="status-text">Idle</span>
+          <span id="status-text" class="status-text" role="status">Idle</span>
         </div>
       </div>
     </div>
@@ -833,14 +833,14 @@
       </div>
       <div class="timeline-row">
         <span id="time-curr" class="time-label">0:00</span>
-        <input id="seek-slider" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0">
+        <input id="seek-slider" class="seek-slider" type="range" min="0" max="100" step="0.1" value="0" aria-label="Posisi lagu">
         <span id="time-total" class="time-label">0:00</span>
       </div>
     </div>
 
     <!-- Right: Visualizer Mode, Lyrics, Studio, Fullscreen -->
     <div class="player-right">
-      <select id="mode-select" class="select-input compact-select" title="Mode Visual">
+      <select id="mode-select" class="select-input compact-select" title="Mode Visual" aria-label="Mode visual">
         <option value="spectrum" selected>Spectrum</option>
         <option value="waveform">Waveform</option>
         <option value="ribbon">Silk Ribbon</option>
@@ -848,7 +848,7 @@
         <option value="reflection">Reflection</option>
       </select>
 
-      <select id="color-select" class="select-input compact-select" title="Tema Warna">
+      <select id="color-select" class="select-input compact-select" title="Tema Warna" aria-label="Tema warna">
         <option value="white">White</option>
         <option value="aurora" selected>Aurora</option>
         <option value="cyberpunk">Cyberpunk</option>
@@ -864,13 +864,13 @@
       </select>
 
       <button id="btn-skip-ad" class="btn btn-primary btn-sm hidden" title="Lewati Iklan YouTube">Lewati Iklan ⏭</button>
-      <button id="btn-vis-power" class="btn btn-secondary btn-sm overlay-active" title="Matikan / Nyalakan Visualizer agar Laptop Ringan (V)">Vis</button>
-      <button id="btn-hud-overlay" class="btn btn-secondary btn-sm" title="Game Lyrics Overlay Transparan (G)">Overlay (G)</button>
-      <button id="btn-lyrics-toggle" class="btn btn-secondary btn-sm" title="Panel Lirik (L)">Lirik (L)</button>
-      <button id="btn-toggle-panel" class="btn btn-primary btn-sm" title="Pengaturan Studio (S)">Studio (S)</button>
-      <button id="btn-fullscreen" class="icon-btn" title="Fullscreen (F)">⛶</button>
-      <button id="btn-hide-hud" class="icon-btn" title="Sembunyikan UI (H)">👁</button>
-      <button id="btn-stop" class="icon-btn" title="Pilih / Ganti Sumber Audio">⚙</button>
+      <button id="btn-vis-power" class="btn btn-secondary btn-sm overlay-active" title="Matikan / Nyalakan Visualizer agar Laptop Ringan (V)" aria-keyshortcuts="V">Vis</button>
+      <button id="btn-hud-overlay" class="btn btn-secondary btn-sm" title="Game Lyrics Overlay Transparan (G)" aria-keyshortcuts="G">Overlay <kbd class="kbd-hint">G</kbd></button>
+      <button id="btn-lyrics-toggle" class="btn btn-secondary btn-sm" title="Panel Lirik (L)" aria-keyshortcuts="L">Lirik <kbd class="kbd-hint">L</kbd></button>
+      <button id="btn-toggle-panel" class="btn btn-primary btn-sm" title="Pengaturan Studio (S)" aria-keyshortcuts="S">Studio <kbd class="kbd-hint">S</kbd></button>
+      <button id="btn-fullscreen" class="icon-btn" title="Fullscreen (F)" aria-label="Fullscreen" aria-keyshortcuts="F"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+      <button id="btn-hide-hud" class="icon-btn" title="Sembunyikan UI (H)" aria-label="Sembunyikan UI" aria-keyshortcuts="H"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button id="btn-stop" class="icon-btn" title="Pilih / Ganti Sumber Audio" aria-label="Pilih sumber audio"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4M7 6v12M11 3v18M15 7v10M19 10v4"/></svg></button>
     </div>
   </div>
 

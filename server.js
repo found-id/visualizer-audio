@@ -5,7 +5,6 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const WORKSPACE_DIR = __dirname;
-const WWW_ROOT = path.resolve(WORKSPACE_DIR, '../..');
 const AUDIO_BRIDGE_EXE = [
   path.join(WORKSPACE_DIR, 'desktop-rust', 'target', 'release', 'audio-bridge.exe'),
   path.join(WORKSPACE_DIR, 'bin', 'audio-bridge.exe'),
@@ -934,10 +933,54 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
+// --- Request security (mirrors cobra-backend.rs) ---
+// Only pages from this machine, our own extension and the native overlay may talk to the bridge.
+function isLocalHostName(host) {
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
+function hostOnly(authority) {
+  if (authority.startsWith('[')) {
+    const i = authority.indexOf(']');
+    return i >= 0 ? authority.slice(0, i + 1) : authority;
+  }
+  return authority.split(':')[0];
+}
+
+function isLocalOrigin(origin) {
+  if (origin.startsWith('chrome-extension://')) return true;
+  const m = /^https?:\/\/([^/]+)/i.exec(origin);
+  return Boolean(m) && isLocalHostName(hostOnly(m[1].toLowerCase()));
+}
+
+// Dot-folders (.git, .desktop-profile with browser cookies, .overlay-config.json) and tool folders
+// are never served.
+function isPublicStaticPath(rel) {
+  const clean = rel.replace(/^\/+/, '');
+  if (clean.includes('\\') || clean.includes('..')) return false;
+  const segs = clean.split('/').filter(Boolean);
+  if (segs.length && ['desktop-rust', 'bin', 'browser-extension', 'node_modules'].includes(segs[0].toLowerCase())) {
+    return false;
+  }
+  return !segs.some((s) => s.startsWith('.'));
+}
+
 async function handleRequest(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  const hostOk = !req.headers.host || isLocalHostName(hostOnly(String(req.headers.host).toLowerCase()));
+  const originOk = origin ? isLocalOrigin(origin) : req.headers['sec-fetch-site'] !== 'cross-site';
+  if (!hostOk || !originOk) {
+    res.writeHead(403, { 'Content-Type': 'text/plain' });
+    res.end('Forbidden');
+    return;
+  }
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1047,7 +1090,8 @@ async function handleRequest(req, res) {
   if (pathname.endsWith('/api/control')) {
     const cmd = parsedUrl.searchParams.get('cmd') || '';
     const pos = parsedUrl.searchParams.get('pos') || '0';
-    const val = parsedUrl.searchParams.get('val') || '';
+    // Forwarded line-by-line to the SMTC worker: strip anything that could inject another command.
+    const val = (parsedUrl.searchParams.get('val') || '').replace(/[^A-Za-z0-9 ._|,-]/g, '').slice(0, 96);
     let ok = false;
     if (cmd === 'scope' && val) {
       mediaScope = val;
@@ -1357,26 +1401,17 @@ async function handleRequest(req, res) {
     return;
   }
 
-  // On port 19847 (desktop/app mode), resolve relative to WORKSPACE_DIR first; on port 80, WWW_ROOT first.
-  const isPort80 = (req.headers.host || '').endsWith(':80') || !(req.headers.host || '').includes(':19847');
-  const firstRoot = isPort80 ? WWW_ROOT : WORKSPACE_DIR;
-  const secondRoot = isPort80 ? WORKSPACE_DIR : WWW_ROOT;
-
-  const resolveSafe = (root, reqPath) => {
-    const rel = reqPath.replace(/^\/+/, '');
-    const candidate = path.resolve(root, rel);
-    const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
-    if (candidate !== root && !candidate.startsWith(rootWithSep)) return null;
-    return candidate;
-  };
-
-  let filePath = resolveSafe(firstRoot, pathname);
-  if (!filePath || !fs.existsSync(filePath)) {
-    filePath = resolveSafe(secondRoot, pathname);
+  // Static files: only this project's own public assets, never the rest of laragon/www.
+  const reqPath = pathname === '/' ? '/index.html' : pathname;
+  let filePath = null;
+  if (isPublicStaticPath(reqPath)) {
+    const candidate = path.resolve(WORKSPACE_DIR, reqPath.replace(/^\/+/, ''));
+    const rootWithSep = WORKSPACE_DIR.endsWith(path.sep) ? WORKSPACE_DIR : WORKSPACE_DIR + path.sep;
+    if (candidate === WORKSPACE_DIR || candidate.startsWith(rootWithSep)) filePath = candidate;
   }
   if (!filePath) {
-    res.writeHead(403, { 'Content-Type': 'text/plain' });
-    res.end('Forbidden');
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not Found');
     return;
   }
   if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
@@ -1403,8 +1438,4 @@ bridgeServer.listen(19847, '127.0.0.1', () => {
   console.log('Media & Lyrics Bridge active on http://127.0.0.1:19847');
 });
 
-const webServer = http.createServer(handleRequest);
-webServer.on('error', () => {});
-webServer.listen(80, '0.0.0.0', () => {
-  console.log('Web Server active on http://localhost/App%20Pribadi/audio%20spectrum%20visualizer/');
-});
+// Loopback only. The old 0.0.0.0:80 listener exposed the whole laragon/www folder to the LAN.

@@ -812,25 +812,21 @@ fn fetch_bass_spectrum(gain: f32, num_bars: usize) -> Option<[f32; 12]> {
     let addr: SocketAddr = "127.0.0.1:19848".parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    // /low returns the first 256 FFT bins as raw bytes (Sub-bass ~20Hz up to High Voice ~4.5kHz).
+    // Much cheaper than the 2048-bin JSON, and it lets the bridge skip full-spectrum work while
+    // only the overlay is listening.
     stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:19848\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /low HTTP/1.1\r\nHost: 127.0.0.1:19848\r\nConnection: close\r\n\r\n")
         .ok()?;
-    let mut raw = Vec::with_capacity(8192);
+    let mut raw = Vec::with_capacity(512);
     let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let freq_pos = text.find("\"freq\":[")?;
-    let rest = &text[freq_pos + 8..];
-    let end_pos = rest.find(']')?;
-    let nums_str = &rest[..end_pos];
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let body = &raw[sep..];
 
-    // Take first 256 FFT bins (Sub-bass ~20Hz up to High Voice ~4.5kHz) and group logarithmically
     let mut bins = [0.0_f32; 256];
-    let mut count = 0usize;
-    for part in nums_str.split(',').take(256) {
-        if let Ok(v) = part.trim().parse::<f32>() {
-            bins[count] = v / 255.0;
-            count += 1;
-        }
+    let count = body.len().min(256);
+    for (dst, &v) in bins.iter_mut().zip(body.iter()) {
+        *dst = v as f32 / 255.0;
     }
     if count < 12 {
         return None;

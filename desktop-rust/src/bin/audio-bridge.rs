@@ -1,12 +1,25 @@
+//! WASAPI loopback audio bridge.
+//!
+//! Endpoints (127.0.0.1:19848 only):
+//!   GET /stream  persistent binary stream of frames (Studio, ~60 fps, no per-frame HTTP overhead)
+//!   GET /low     256 raw bytes of the lowest FFT bins (game overlay, cheap)
+//!   GET /bass    5 comma-separated bass bands (legacy)
+//!   GET /        JSON {active,sampleRate,device,freq[2048],wave[256]} (legacy fallback)
+//!
+//! Binary frame layout (little endian):
+//!   b"CBA1" | sample_rate u32 | n_freq u16 | n_wave u16 | freq[n_freq] u8 | wave[n_wave] u8
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -15,6 +28,11 @@ use rustfft::{num_complex::Complex, FftPlanner};
 const FFT_SIZE: usize = 8192;
 const OUT_FREQ_BINS: usize = 2048;
 const OUT_WAVE_BINS: usize = 256;
+const LOW_BINS: usize = 256;
+const FRAME_HEADER: usize = 12;
+const FRAME_LEN: usize = FRAME_HEADER + OUT_FREQ_BINS + OUT_WAVE_BINS;
+const ACTIVE_WINDOW_MS: u64 = 2000;
+const MAX_STREAMS: usize = 4;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -29,39 +47,151 @@ struct AudioBuffer {
     device_name: String,
 }
 
+impl AudioBuffer {
+    fn push_frames<I: Iterator<Item = f32>>(&mut self, samples: I) {
+        self.ring.extend(samples);
+        let len = self.ring.len();
+        if len > FFT_SIZE {
+            self.ring.drain(..len - FFT_SIZE);
+        }
+    }
+}
+
+/// Latest DSP output shared with the HTTP workers.
+struct Shared {
+    frame: Mutex<Vec<u8>>,
+    frame_seq: AtomicU64,
+    json: Mutex<String>,
+    low: Mutex<[u8; LOW_BINS]>,
+    bass: Mutex<[u8; 5]>,
+    last_full_req: AtomicU64,
+    last_json_req: AtomicU64,
+    last_low_req: AtomicU64,
+    open_streams: AtomicUsize,
+}
+
+/// Only browser pages served from this machine (or our own extension) may read the data.
+fn header_value<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    req.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_local_origin(origin: &str) -> bool {
+    if origin.starts_with("chrome-extension://") {
+        return true;
+    }
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(rest) = rest else { return false };
+    let host = if rest.starts_with('[') {
+        rest.split(']').next().map(|h| &rest[..h.len() + 1]).unwrap_or(rest)
+    } else {
+        rest.split([':', '/']).next().unwrap_or(rest)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Returns Err(()) when a browser from a foreign site is calling, Ok(cors header) otherwise.
+fn cors_header(req: &str) -> Result<String, ()> {
+    match header_value(req, "Origin") {
+        Some(o) if is_local_origin(o) => Ok(format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n")),
+        Some(_) => Err(()),
+        None => {
+            if header_value(req, "Sec-Fetch-Site").map_or(false, |v| v.eq_ignore_ascii_case("cross-site")) {
+                Err(())
+            } else {
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+fn respond(s: &mut TcpStream, status: &str, ctype: &str, cors: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{cors}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(body);
+    let _ = s.flush();
+}
+
+fn open_default_device() -> (cpal::Device, cpal::SupportedStreamConfig, String) {
+    loop {
+        let host = cpal::default_host();
+        if let Some(device) = host.default_output_device() {
+            if let Ok(cfg) = device.default_output_config() {
+                let name = device.name().unwrap_or_else(|_| "System Loopback".to_string());
+                return (device, cfg, name);
+            }
+        }
+        // No output device yet (e.g. headset unplugged during boot): wait instead of crashing.
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn serve_stream(mut s: TcpStream, shared: Arc<Shared>, cors: String) {
+    if shared.open_streams.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS {
+        shared.open_streams.fetch_sub(1, Ordering::SeqCst);
+        respond(&mut s, "503 Service Unavailable", "text/plain", &cors, b"too many streams");
+        return;
+    }
+    let _ = s.set_nodelay(true);
+    let _ = s.set_write_timeout(Some(Duration::from_millis(1500)));
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n{cors}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    );
+    let mut last_seq = 0u64;
+    let mut buf = Vec::with_capacity(FRAME_LEN);
+    if s.write_all(head.as_bytes()).is_ok() {
+        loop {
+            shared.last_full_req.store(now_ms(), Ordering::Relaxed);
+            let seq = shared.frame_seq.load(Ordering::Acquire);
+            if seq != last_seq {
+                last_seq = seq;
+                buf.clear();
+                buf.extend_from_slice(&shared.frame.lock().unwrap());
+                if buf.len() == FRAME_LEN && s.write_all(&buf).is_err() {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+    shared.open_streams.fetch_sub(1, Ordering::SeqCst);
+}
+
 fn main() {
-    let shared = Arc::new(Mutex::new(AudioBuffer {
+    let audio = Arc::new(Mutex::new(AudioBuffer {
         ring: VecDeque::from(vec![0.0f32; FFT_SIZE]),
         sample_rate: 48000,
         device_name: String::from("System Loopback"),
     }));
 
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .expect("No default output device");
-    let dev_name = device
-        .name()
-        .unwrap_or_else(|_| "System Loopback".to_string());
-    let supported = device
-        .default_output_config()
-        .expect("Failed to get output config");
-
+    let (device, supported, dev_name) = open_default_device();
     let sample_rate = supported.sample_rate().0;
-    let channels = supported.channels() as usize;
+    let channels = (supported.channels() as usize).max(1);
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
 
     {
-        let mut guard = shared.lock().unwrap();
+        let mut guard = audio.lock().unwrap();
         guard.sample_rate = sample_rate;
         guard.device_name = dev_name.clone();
     }
 
-    // Watch for Windows default output device changes (e.g. Bluetooth headset connected/disconnected)
+    // Exit when the Windows default output device changes (Bluetooth headset etc.);
+    // cobra-backend restarts the bridge on the new device within a few seconds.
     let initial_dev_name = dev_name;
     thread::spawn(move || loop {
-        thread::sleep(std::time::Duration::from_millis(2500));
+        thread::sleep(Duration::from_millis(2500));
         if let Some(cur_dev) = cpal::default_host().default_output_device() {
             if let Ok(cur_name) = cur_dev.name() {
                 if cur_name != initial_dev_name {
@@ -72,71 +202,61 @@ fn main() {
     });
 
     let err_fn = |err| eprintln!("Stream error: {err}");
-    let stream_shared = Arc::clone(&shared);
-
-    let _stream = match sample_format {
-        SampleFormat::F32 => {
-            let s = stream_shared;
-            device
-                .build_input_stream(
-                    &config,
-                    move |data: &[f32], _| {
-                        if let Ok(mut g) = s.lock() {
-                            for frame in data.chunks(channels.max(1)) {
-                                let mono: f32 =
-                                    frame.iter().copied().sum::<f32>() / frame.len() as f32;
-                                if g.ring.len() >= FFT_SIZE {
-                                    g.ring.pop_front();
-                                }
-                                g.ring.push_back(mono);
-                            }
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
-                .unwrap()
+    let stream_audio = Arc::clone(&audio);
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
+            &config,
+            move |data: &[f32], _| {
+                if let Ok(mut g) = stream_audio.lock() {
+                    g.push_frames(
+                        data.chunks(channels)
+                            .map(|f| f.iter().copied().sum::<f32>() / f.len() as f32),
+                    );
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _| {
+                if let Ok(mut g) = stream_audio.lock() {
+                    g.push_frames(data.chunks(channels).map(|f| {
+                        f.iter().map(|&v| v as f32 / i16::MAX as f32).sum::<f32>() / f.len() as f32
+                    }));
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            eprintln!("Unsupported sample format: {other:?}");
+            std::process::exit(1);
         }
-        SampleFormat::I16 => {
-            let s = stream_shared;
-            device
-                .build_input_stream(
-                    &config,
-                    move |data: &[i16], _| {
-                        if let Ok(mut g) = s.lock() {
-                            for frame in data.chunks(channels.max(1)) {
-                                let mono: f32 = frame
-                                    .iter()
-                                    .map(|&v| v as f32 / i16::MAX as f32)
-                                    .sum::<f32>()
-                                    / frame.len() as f32;
-                                if g.ring.len() >= FFT_SIZE {
-                                    g.ring.pop_front();
-                                }
-                                g.ring.push_back(mono);
-                            }
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
-                .unwrap()
-        }
-        _ => panic!("Unsupported sample format"),
     };
-    _stream.play().unwrap();
+    let Ok(stream) = stream else {
+        eprintln!("Failed to open loopback stream");
+        std::process::exit(1);
+    };
+    if stream.play().is_err() {
+        std::process::exit(1);
+    }
 
-    // Background DSP worker computing FFT at ~60Hz (auto-hibernates when idle!)
-    let dsp_shared = Arc::clone(&shared);
-    let latest_json = Arc::new(Mutex::new(String::from("{\"active\":true}")));
-    let json_writer = Arc::clone(&latest_json);
-    let latest_bass = Arc::new(Mutex::new([0u8; 5]));
-    let bass_writer = Arc::clone(&latest_bass);
-    let last_full_req_ms = Arc::new(AtomicU64::new(now_ms()));
-    let last_bass_req_ms = Arc::new(AtomicU64::new(0));
-    let full_req_dsp = Arc::clone(&last_full_req_ms);
-    let bass_req_dsp = Arc::clone(&last_bass_req_ms);
+    let shared = Arc::new(Shared {
+        frame: Mutex::new(Vec::with_capacity(FRAME_LEN)),
+        frame_seq: AtomicU64::new(0),
+        json: Mutex::new(String::from("{\"active\":true}")),
+        low: Mutex::new([0u8; LOW_BINS]),
+        bass: Mutex::new([0u8; 5]),
+        last_full_req: AtomicU64::new(now_ms()),
+        last_json_req: AtomicU64::new(0),
+        last_low_req: AtomicU64::new(0),
+        open_streams: AtomicUsize::new(0),
+    });
 
+    // DSP worker: ~60 Hz while somebody listens, sleeps otherwise.
+    let dsp = Arc::clone(&shared);
+    let dsp_audio = Arc::clone(&audio);
     thread::spawn(move || {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
@@ -146,24 +266,32 @@ fn main() {
         let mut samples = vec![0.0f32; FFT_SIZE];
         let mut fft_buf = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
         let mut smoothed_freq = vec![0.0f32; OUT_FREQ_BINS];
+        let mut freq_bytes = vec![0u8; OUT_FREQ_BINS];
+        let mut wave_bytes = vec![0u8; OUT_WAVE_BINS];
+        let mut frame = Vec::with_capacity(FRAME_LEN);
         let mut json_scratch = String::with_capacity(12288);
+        let norm = 2.0 / FFT_SIZE as f32;
+        let (min_db, max_db) = (-95.0f32, -16.0f32);
+        let db_range = max_db - min_db;
 
         loop {
             let t_now = now_ms();
-            let full_active = t_now.saturating_sub(full_req_dsp.load(Ordering::Relaxed)) < 2000;
-            let bass_active = t_now.saturating_sub(bass_req_dsp.load(Ordering::Relaxed)) < 2000;
+            let recent = |a: &AtomicU64| t_now.saturating_sub(a.load(Ordering::Relaxed)) < ACTIVE_WINDOW_MS;
+            let full_active = recent(&dsp.last_full_req) || recent(&dsp.last_json_req);
+            let json_active = recent(&dsp.last_json_req);
+            let low_active = recent(&dsp.last_low_req);
 
-            if !full_active && !bass_active {
-                thread::sleep(std::time::Duration::from_millis(220));
+            if !full_active && !low_active {
+                thread::sleep(Duration::from_millis(220));
                 continue;
             }
 
             let (sr, dev) = {
-                let g = dsp_shared.lock().unwrap();
+                let g = dsp_audio.lock().unwrap();
                 for (dst, &src) in samples.iter_mut().zip(g.ring.iter()) {
                     *dst = src;
                 }
-                (g.sample_rate, g.device_name.clone())
+                (g.sample_rate, if json_active { g.device_name.clone() } else { String::new() })
             };
 
             for i in 0..FFT_SIZE {
@@ -171,82 +299,77 @@ fn main() {
             }
             fft.process(&mut fft_buf);
 
-            let norm = 2.0 / FFT_SIZE as f32;
-            let min_db = -95.0f32;
-            let max_db = -16.0f32;
-            let db_range = max_db - min_db;
-
-            let calc_bins = if full_active { OUT_FREQ_BINS } else { 48 };
-            let mut freq_bytes = Vec::with_capacity(calc_bins);
+            // Overlay-only mode needs just the lowest bins: skip the rest of the work.
+            let calc_bins = if full_active { OUT_FREQ_BINS } else { LOW_BINS };
             for b in 0..calc_bins {
                 let mag = fft_buf[b].norm() * norm;
                 let db = 20.0 * (mag + 1e-7).log10();
                 let scaled = ((db - min_db) / db_range).clamp(0.0, 1.0);
                 smoothed_freq[b] = smoothed_freq[b] * 0.45 + scaled * 0.55;
-                freq_bytes.push((smoothed_freq[b] * 255.0) as u8);
+                freq_bytes[b] = (smoothed_freq[b] * 255.0) as u8;
             }
 
-            // Compute 5 bass bands (~20Hz - 250Hz) for lightweight overlay spectrum
+            {
+                let mut low = dsp.low.lock().unwrap();
+                low.copy_from_slice(&freq_bytes[..LOW_BINS]);
+            }
             let bass_ranges: [(usize, usize); 5] = [(3, 7), (7, 13), (13, 21), (21, 31), (31, 43)];
             let mut b5 = [0u8; 5];
             for (idx, (lo, hi)) in bass_ranges.iter().enumerate() {
-                let mut peak = 0u8;
-                for b in *lo..(*hi).min(freq_bytes.len()) {
-                    if freq_bytes[b] > peak {
-                        peak = freq_bytes[b];
-                    }
-                }
-                b5[idx] = peak;
+                b5[idx] = freq_bytes[*lo..*hi].iter().copied().max().unwrap_or(0);
             }
-            if let Ok(mut bw) = bass_writer.lock() {
-                *bw = b5;
-            }
+            *dsp.bass.lock().unwrap() = b5;
 
             if full_active {
                 let step = FFT_SIZE / OUT_WAVE_BINS;
-                let mut wave_bytes = Vec::with_capacity(OUT_WAVE_BINS);
-                for i in 0..OUT_WAVE_BINS {
-                    let start = i * step;
-                    let end = (start + step).min(FFT_SIZE);
-                    let mut peak = 0.0f32;
-                    for &s in &samples[start..end] {
-                        let a = s.abs();
-                        if a > peak {
-                            peak = a;
+                for (i, w) in wave_bytes.iter_mut().enumerate() {
+                    let chunk = &samples[i * step..(i + 1) * step];
+                    let peak = chunk.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                    *w = (peak.clamp(0.0, 1.0) * 255.0) as u8;
+                }
+
+                frame.clear();
+                frame.extend_from_slice(b"CBA1");
+                frame.extend_from_slice(&sr.to_le_bytes());
+                frame.extend_from_slice(&(OUT_FREQ_BINS as u16).to_le_bytes());
+                frame.extend_from_slice(&(OUT_WAVE_BINS as u16).to_le_bytes());
+                frame.extend_from_slice(&freq_bytes);
+                frame.extend_from_slice(&wave_bytes);
+                {
+                    let mut f = dsp.frame.lock().unwrap();
+                    f.clear();
+                    f.extend_from_slice(&frame);
+                }
+                dsp.frame_seq.fetch_add(1, Ordering::Release);
+
+                if json_active {
+                    let escaped_dev = dev.replace('\\', "\\\\").replace('"', "\\\"");
+                    json_scratch.clear();
+                    let _ = write!(
+                        json_scratch,
+                        "{{\"active\":true,\"sampleRate\":{sr},\"device\":\"{escaped_dev}\",\"freq\":["
+                    );
+                    for (i, &v) in freq_bytes.iter().enumerate() {
+                        if i > 0 {
+                            json_scratch.push(',');
                         }
+                        let _ = write!(json_scratch, "{v}");
                     }
-                    wave_bytes.push((peak.clamp(0.0, 1.0) * 255.0) as u8);
-                }
-
-                let escaped_dev = dev.replace('\\', "\\\\").replace('"', "\\\"");
-                json_scratch.clear();
-                let _ = write!(
-                    json_scratch,
-                    "{{\"active\":true,\"sampleRate\":{},\"device\":\"{}\",\"freq\":[",
-                    sr, escaped_dev
-                );
-                for (i, &v) in freq_bytes.iter().enumerate() {
-                    if i > 0 {
-                        json_scratch.push(',');
+                    json_scratch.push_str("],\"wave\":[");
+                    for (i, &v) in wave_bytes.iter().enumerate() {
+                        if i > 0 {
+                            json_scratch.push(',');
+                        }
+                        let _ = write!(json_scratch, "{v}");
                     }
-                    let _ = write!(json_scratch, "{}", v);
-                }
-                json_scratch.push_str("],\"wave\":[");
-                for (i, &v) in wave_bytes.iter().enumerate() {
-                    if i > 0 {
-                        json_scratch.push(',');
-                    }
-                    let _ = write!(json_scratch, "{}", v);
-                }
-                json_scratch.push_str("]}");
-
-                if let Ok(mut j) = json_writer.lock() {
+                    json_scratch.push_str("]}");
+                    let mut j = dsp.json.lock().unwrap();
                     j.clear();
                     j.push_str(&json_scratch);
                 }
             }
 
-            thread::sleep(std::time::Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(16));
         }
     });
 
@@ -257,15 +380,12 @@ fn main() {
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..4 {
         let rx_worker = Arc::clone(&rx);
-        let json_reader = Arc::clone(&latest_json);
-        let bass_reader = Arc::clone(&latest_bass);
-        let full_req_http = Arc::clone(&last_full_req_ms);
-        let bass_req_http = Arc::clone(&last_bass_req_ms);
+        let sh = Arc::clone(&shared);
         thread::spawn(move || loop {
             let Ok(mut s) = rx_worker.lock().unwrap().recv() else {
                 break;
             };
-            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
             let mut buf = [0u8; 4096];
             let mut total = 0usize;
             while total < buf.len() {
@@ -279,33 +399,44 @@ fn main() {
                     }
                 }
             }
-            if buf[..total].starts_with(b"OPTIONS ") {
-                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n";
-                let _ = s.write_all(resp.as_bytes());
+            let req = String::from_utf8_lossy(&buf[..total]).into_owned();
+            let Ok(cors) = cors_header(&req) else {
+                respond(&mut s, "403 Forbidden", "text/plain", "", b"Forbidden");
                 continue;
-            }
-            if buf[..total].starts_with(b"GET /bass") {
-                bass_req_http.store(now_ms(), Ordering::Relaxed);
-                let b = *bass_reader.lock().unwrap();
-                let body = format!("{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4]);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+            };
+            let target = req.split_whitespace().nth(1).unwrap_or("/");
+            let path = target.split('?').next().unwrap_or("/");
+
+            if req.starts_with("OPTIONS ") {
+                let head = format!(
+                    "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
                 );
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.flush();
+                let _ = s.write_all(head.as_bytes());
                 continue;
             }
-            full_req_http.store(now_ms(), Ordering::Relaxed);
-            let body = json_reader.lock().unwrap().clone();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = s.write_all(resp.as_bytes());
-            let _ = s.flush();
+            match path {
+                "/stream" => {
+                    let sh2 = Arc::clone(&sh);
+                    // Long-lived: give it its own thread so the pool stays free.
+                    thread::spawn(move || serve_stream(s, sh2, cors));
+                }
+                "/low" => {
+                    sh.last_low_req.store(now_ms(), Ordering::Relaxed);
+                    let low = *sh.low.lock().unwrap();
+                    respond(&mut s, "200 OK", "application/octet-stream", &cors, &low);
+                }
+                "/bass" => {
+                    sh.last_low_req.store(now_ms(), Ordering::Relaxed);
+                    let b = *sh.bass.lock().unwrap();
+                    let body = format!("{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4]);
+                    respond(&mut s, "200 OK", "text/plain", &cors, body.as_bytes());
+                }
+                _ => {
+                    sh.last_json_req.store(now_ms(), Ordering::Relaxed);
+                    let body = sh.json.lock().unwrap().clone();
+                    respond(&mut s, "200 OK", "application/json", &cors, body.as_bytes());
+                }
+            }
         });
     }
 

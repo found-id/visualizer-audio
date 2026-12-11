@@ -1,3 +1,19 @@
+/* Bundled fonts: works offline and makes no request to an external CDN. */
+@font-face {
+  font-family: "Satoshi";
+  src: url("assets/fonts/Satoshi-Regular.ttf") format("truetype");
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Satoshi";
+  src: url("assets/fonts/Satoshi-Bold.ttf") format("truetype");
+  font-weight: 700 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --ui-accent: #6366f1;
   --ui-accent-text: #ffffff;
@@ -82,7 +98,7 @@ body {
   height: 100%;
   background: #000000;
   color: var(--ui-text);
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "Satoshi", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
   font-size: 13px;
   overflow: hidden;
   user-select: none;
@@ -1411,5 +1427,53 @@ input[type="range"]:active::-webkit-slider-thumb {
   }
   .player-right {
     justify-content: space-between;
+  }
+}
+
+
+/* ---------- Accessibility & polish ---------- */
+
+/* Visible keyboard focus (mouse clicks stay ring-free). */
+:where(button, select, input, [role="button"], [tabindex]):focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+input[type="range"]:focus-visible {
+  outline-offset: 4px;
+}
+
+/* Keyboard shortcut hint inside HUD buttons. */
+.kbd-hint {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 4px;
+  min-width: 14px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  font: 600 0.62rem/1.35 "Satoshi", "Segoe UI", sans-serif;
+  text-align: center;
+  opacity: 0.55;
+  vertical-align: 1px;
+}
+
+.icon-btn svg {
+  display: block;
+  margin: auto;
+  pointer-events: none;
+}
+
+.status-text {
+  white-space: nowrap;
+}
+
+/* Respect the Windows "Show animations" setting. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

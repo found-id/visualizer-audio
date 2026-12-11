@@ -1305,9 +1305,9 @@ fn find_best_lyrics(
     }
 
     if all.is_empty() {
-        let empty = json!({ "found": false, "candidates": [] });
-        state.lyrics_cache.lock().unwrap().insert(cache_key, empty.clone());
-        return empty;
+        // Not cached: a miss is often a temporary network failure, and caching it would hide
+        // the lyrics for this song until the app restarts.
+        return json!({ "found": false, "candidates": [] });
     }
 
     for c in &mut all {
@@ -1345,6 +1345,13 @@ fn start_audio_bridge(state: &Arc<AppState>) {
     let mut guard = state.audio_proc.lock().unwrap();
     if let Some(ref mut child) = *guard {
         if child.try_wait().ok().flatten().is_none() {
+            return;
+        }
+    }
+    // Another bridge instance already owns the port (e.g. started by server.js): don't spawn a
+    // second one that would only fail to bind and exit, every watchdog tick.
+    if let Ok(addr) = "127.0.0.1:19848".parse::<SocketAddr>() {
+        if guard.is_none() && TcpStream::connect_timeout(&addr, Duration::from_millis(60)).is_ok() {
             return;
         }
     }
@@ -1688,11 +1695,13 @@ fn parse_query(q: &str) -> HashMap<String, String> {
     map
 }
 
-fn send_http(s: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+/// `cors` is either empty or a ready-made `Access-Control-Allow-Origin: ...\r\nVary: Origin\r\n` block.
+fn send_http(s: &mut TcpStream, cors: &str, status: &str, content_type: &str, body: &[u8]) {
     let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\n{}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         content_type,
+        cors,
         body.len()
     );
     let _ = s.write_all(hdr.as_bytes());
@@ -1714,7 +1723,58 @@ fn mime_for(path: &Path) -> &'static str {
     }
 }
 
+// --- Request security ---
+//
+// The backend only ever talks to pages served from this machine, our own browser extension
+// and the native overlay (which sends no Origin). Everything else is refused so that random
+// websites cannot drive media controls, launch processes or read state.
+
+fn is_local_host_name(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Splits "host:port" (or "[::1]:port") and returns the host part.
+fn host_only(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(i) => &authority[..=i],
+            None => authority,
+        }
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+}
+
+fn is_local_origin(origin: &str) -> bool {
+    if origin.starts_with("chrome-extension://") {
+        return true;
+    }
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    is_local_host_name(host_only(authority))
+}
+
+/// Static assets that may be served. Dot-folders (.git, .desktop-profile with browser cookies,
+/// .overlay-config.json, ...) and build/tool folders are never exposed.
+fn is_public_static_path(rel: &str) -> bool {
+    let rel = rel.trim_start_matches('/');
+    if rel.contains('\\') || rel.contains("..") {
+        return false;
+    }
+    let mut segments = rel.split('/').filter(|s| !s.is_empty());
+    let first = segments.clone().next().unwrap_or("");
+    if matches!(first.to_ascii_lowercase().as_str(), "desktop-rust" | "bin" | "browser-extension") {
+        return false;
+    }
+    !segments.any(|seg| seg.starts_with('.'))
+}
+
 fn resolve_safe(root: &Path, req_path: &str) -> Option<PathBuf> {
+    if !is_public_static_path(req_path) {
+        return None;
+    }
     let rel = req_path.trim_start_matches('/');
     let joined = root.join(rel);
     let canon_root = fs::canonicalize(root).ok()?;
@@ -1758,21 +1818,42 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     let method = parts.next().unwrap_or("GET");
     let raw_target = parts.next().unwrap_or("/");
 
-    if method == "OPTIONS" {
-        send_http(&mut s, "204 No Content", "text/plain", b"");
-        return;
-    }
-
     let mut content_len = 0usize;
     let mut host_hdr = String::new();
+    let mut origin_hdr: Option<String> = None;
+    let mut fetch_site = String::new();
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
+            let k = k.trim();
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("host") {
                 host_hdr = v.trim().to_string();
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+                fetch_site = v.trim().to_ascii_lowercase();
             }
         }
+    }
+
+    // DNS-rebinding guard: the Host must be a loopback name.
+    let host_ok = host_hdr.is_empty() || is_local_host_name(host_only(&host_hdr));
+    let (origin_ok, cors) = match origin_hdr.as_deref() {
+        Some(o) if is_local_origin(o) => (true, format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n")),
+        Some(_) => (false, String::new()),
+        // No Origin: native overlay / launcher / same-origin navigation. Block cross-site
+        // subresource tricks such as <img src="http://127.0.0.1:19847/api/control?...">.
+        None => (fetch_site != "cross-site", String::new()),
+    };
+    if !host_ok || !origin_ok {
+        send_http(&mut s, "", "403 Forbidden", "text/plain", b"Forbidden");
+        return;
+    }
+
+    if method == "OPTIONS" {
+        send_http(&mut s, &cors, "204 No Content", "text/plain", b"");
+        return;
     }
     let mut body_bytes = buf[hdr_end..].to_vec();
     while body_bytes.len() < content_len && body_bytes.len() < 262_144 {
@@ -1799,7 +1880,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                     let mut raw = Vec::new();
                     let _ = asock.read_to_end(&mut raw);
                     if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        send_http(&mut s, "200 OK", "application/json", &raw[sep + 4..]);
+                        send_http(&mut s, &cors, "200 OK", "application/json", &raw[sep + 4..]);
                         return;
                     }
                 }
@@ -1808,7 +1889,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                 thread::sleep(Duration::from_millis(180));
             }
         }
-        send_http(&mut s, "200 OK", "application/json", br#"{"active":false}"#);
+        send_http(&mut s, &cors, "200 OK", "application/json", br#"{"active":false}"#);
         return;
     }
 
@@ -1851,7 +1932,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             "adSkippable": ad_skippable,
         }))
         .unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json; charset=utf-8", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json; charset=utf-8", &body);
         return;
     }
 
@@ -1863,7 +1944,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         state.ad_updated_ms.store(now_ms(), Ordering::Relaxed);
         let skip = state.ad_skip_requested.swap(false, Ordering::Relaxed);
         let body = serde_json::to_vec(&json!({ "ok": true, "skip": skip })).unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json", &body);
         return;
     }
 
@@ -1875,7 +1956,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             "cover": m.cover,
         }))
         .unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json; charset=utf-8", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json; charset=utf-8", &body);
         return;
     }
 
@@ -1884,6 +1965,14 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         let pos = query.get("pos").map(|s| s.as_str()).unwrap_or("0");
         let val = query.get("val").map(|s| s.as_str()).unwrap_or("");
         let mut ok = false;
+        // The scope is forwarded line-by-line to the SMTC worker: keep it to a safe charset so a
+        // value can never smuggle extra commands (e.g. "music\nseek:0").
+        let val: String = val
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '|' | ','))
+            .take(96)
+            .collect();
+        let val = val.as_str();
         if cmd == "scope" && !val.is_empty() {
             *state.media_scope.lock().unwrap() = val.to_string();
             {
@@ -1925,14 +2014,14 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             }
         }
         let body = serde_json::to_vec(&json!({ "ok": ok })).unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json", &body);
         return;
     }
 
     if pathname.ends_with("/api/lyrics") {
         let title = query.get("title").map(|s| s.as_str()).unwrap_or("");
         if title.is_empty() {
-            send_http(&mut s, "200 OK", "application/json", br#"{"found":false}"#);
+            send_http(&mut s, &cors, "200 OK", "application/json", br#"{"found":false}"#);
             return;
         }
         let artist = query.get("artist").map(|s| s.as_str()).unwrap_or("");
@@ -1941,7 +2030,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         let fresh = query.get("fresh").map(|s| s == "1").unwrap_or(false);
         let result = find_best_lyrics(state, title, artist, duration, fresh, album);
         let body = serde_json::to_vec(&result).unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json; charset=utf-8", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json; charset=utf-8", &body);
         return;
     }
 
@@ -1965,7 +2054,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             "config": cfg,
         }))
         .unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json", &body);
         return;
     }
 
@@ -1985,7 +2074,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                 }
             }
             let body = serde_json::to_vec(&json!({ "ok": true, "running": is_overlay_running(state) })).unwrap_or_default();
-            send_http(&mut s, "200 OK", "application/json", &body);
+            send_http(&mut s, &cors, "200 OK", "application/json", &body);
             return;
         }
         sync_server_overlay_fallback(state);
@@ -1995,7 +2084,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             obj.insert("running".into(), json!(is_overlay_running(state)));
         }
         let body = serde_json::to_vec(&val).unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json; charset=utf-8", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json; charset=utf-8", &body);
         return;
     }
 
@@ -2007,17 +2096,17 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         if has_cov && cov_ver > 0 {
             let cache = state.cached_cover_rgba.lock().unwrap();
             if cache.0 == cov_ver && !cache.1.is_empty() {
-                send_http(&mut s, "200 OK", "application/octet-stream", &cache.1);
+                send_http(&mut s, &cors, "200 OK", "application/octet-stream", &cache.1);
                 return;
             }
             drop(cache);
             if let Ok(bytes) = fs::read(state.workspace.join(".overlay-cover.rgba")) {
                 *state.cached_cover_rgba.lock().unwrap() = (cov_ver, bytes.clone());
-                send_http(&mut s, "200 OK", "application/octet-stream", &bytes);
+                send_http(&mut s, &cors, "200 OK", "application/octet-stream", &bytes);
                 return;
             }
         }
-        send_http(&mut s, "204 No Content", "application/octet-stream", b"");
+        send_http(&mut s, &cors, "204 No Content", "application/octet-stream", b"");
         return;
     }
 
@@ -2029,7 +2118,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             }
         }
         let body = serde_json::to_vec(&json!({ "ok": ok })).unwrap_or_default();
-        send_http(&mut s, "200 OK", "application/json", &body);
+        send_http(&mut s, &cors, "200 OK", "application/json", &body);
         return;
     }
 
@@ -2117,20 +2206,13 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             ),
         ]
         .join("\n");
-        send_http(&mut s, "200 OK", "text/plain; charset=utf-8", payload.as_bytes());
+        send_http(&mut s, &cors, "200 OK", "text/plain; charset=utf-8", payload.as_bytes());
         return;
     }
 
-    // Static files
-    let www_root = state.workspace.join("../..");
-    let is_port_80 = host_hdr.ends_with(":80") || !host_hdr.contains(":19847");
-    let (first_root, second_root) = if is_port_80 {
-        (www_root.as_path(), state.workspace.as_path())
-    } else {
-        (state.workspace.as_path(), www_root.as_path())
-    };
+    // Static files: only this project's own public assets, never the rest of laragon/www.
     let req_clean = if pathname == "/" { "/index.html" } else { pathname.as_str() };
-    let mut target = resolve_safe(first_root, req_clean).or_else(|| resolve_safe(second_root, req_clean));
+    let mut target = resolve_safe(&state.workspace, req_clean);
     if let Some(ref p) = target {
         if p.is_dir() {
             let idx = p.join("index.html");
@@ -2140,12 +2222,12 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     if let Some(p) = target {
         if p.is_file() {
             if let Ok(bytes) = fs::read(&p) {
-                send_http(&mut s, "200 OK", mime_for(&p), &bytes);
+                send_http(&mut s, &cors, "200 OK", mime_for(&p), &bytes);
                 return;
             }
         }
     }
-    send_http(&mut s, "404 Not Found", "text/plain", b"Not Found");
+    send_http(&mut s, &cors, "404 Not Found", "text/plain", b"Not Found");
 }
 
 fn serve_listener(listener: TcpListener, state: Arc<AppState>) {
@@ -2205,15 +2287,16 @@ fn main() {
                 stop_audio_bridge_for_hibernation(&hib_state);
             }
         } else {
-            wake_audio_bridge_if_needed(&hib_state);
+            // Clears the hibernation flag and (re)spawns the bridge if it is not alive. The bridge
+            // exits on purpose when the Windows output device changes, so this also restarts it
+            // on the new device.
+            hib_state.audio_hibernated.store(false, Ordering::Relaxed);
+            start_audio_bridge(&hib_state);
         }
     });
 
-    if let Ok(web_listener) = TcpListener::bind("0.0.0.0:80") {
-        let st = Arc::clone(&state);
-        thread::spawn(move || serve_listener(web_listener, st));
-    }
-
+    // Loopback only. The old 0.0.0.0:80 listener exposed the whole laragon/www folder
+    // (source code, .git, browser profile) to the local network and is gone on purpose.
     let bridge_listener = TcpListener::bind("127.0.0.1:19847").expect("Failed to bind 127.0.0.1:19847");
     serve_listener(bridge_listener, state);
 }

@@ -215,7 +215,16 @@
     ['dpr-slider', 'dpr-num'],
   ];
 
-  const getVal = (id) => parseFloat(document.getElementById(id).value) || 0;
+  // Called dozens of times per frame by the renderer: cache the element lookups.
+  const valElCache = new Map();
+  const getVal = (id) => {
+    let el = valElCache.get(id);
+    if (!el) {
+      el = document.getElementById(id);
+      valElCache.set(id, el);
+    }
+    return parseFloat(el.value) || 0;
+  };
 
   const THEMES = {
     white: { stops: ['#ffffff', '#d4d4d8'], glow: '#ffffff', peak: '#ffffff' },
@@ -304,8 +313,13 @@
   let animationId = null;
   let bridgeAudioTimer = null;
   let bridgeAudioSampleRate = 48000;
-  let bridgeFreqArr = new Array(2048).fill(0);
-  let bridgeWaveArr = new Array(256).fill(128);
+  let bridgeFreqArr = new Uint8Array(2048);
+  let bridgeWaveArr = new Uint8Array(256).fill(128);
+  // Persistent binary stream from audio-bridge (/stream). One connection replaces ~60 JSON
+  // requests per second; legacy JSON polling is kept for older audio-bridge.exe builds.
+  let bridgeStreamCtl = null;
+  let bridgeStreamSupported = true;
+  let bridgeStreamRetryAt = 0;
 
   let freqData = null;
   let timeData = null;
@@ -627,6 +641,10 @@
       clearInterval(bridgeAudioTimer);
       bridgeAudioTimer = null;
     }
+    if (bridgeStreamCtl) {
+      bridgeStreamCtl.abort();
+      bridgeStreamCtl = null;
+    }
     if (animationId) {
       cancelAnimationFrame(animationId);
       animationId = null;
@@ -676,6 +694,67 @@
     return null;
   }
 
+  // Frame: "CBA1" | sampleRate u32 LE | nFreq u16 LE | nWave u16 LE | freq[nFreq] | wave[nWave]
+  const BRIDGE_FRAME_HEADER = 12;
+
+  function applyBridgeFrame(buf, off) {
+    const dv = new DataView(buf.buffer, buf.byteOffset + off, BRIDGE_FRAME_HEADER);
+    const sr = dv.getUint32(4, true);
+    const nFreq = dv.getUint16(8, true);
+    const nWave = dv.getUint16(10, true);
+    const fStart = off + BRIDGE_FRAME_HEADER;
+    if (!(bridgeFreqArr instanceof Uint8Array) || bridgeFreqArr.length !== nFreq) bridgeFreqArr = new Uint8Array(nFreq);
+    if (!(bridgeWaveArr instanceof Uint8Array) || bridgeWaveArr.length !== nWave) bridgeWaveArr = new Uint8Array(nWave);
+    bridgeFreqArr.set(buf.subarray(fStart, fStart + nFreq));
+    bridgeWaveArr.set(buf.subarray(fStart + nFreq, fStart + nFreq + nWave));
+    if (sr) bridgeAudioSampleRate = sr;
+  }
+
+  async function runBridgeStream() {
+    const ctl = new AbortController();
+    bridgeStreamCtl = ctl;
+    try {
+      const res = await fetch(`${BRIDGE_AUDIO_URL}/stream`, { cache: 'no-store', signal: ctl.signal });
+      const type = res.headers.get('content-type') || '';
+      if (!res.ok || !res.body || !type.includes('octet-stream')) {
+        // Older audio-bridge.exe answers /stream with JSON: switch to legacy polling for good.
+        if (res.ok && !type.includes('octet-stream')) bridgeStreamSupported = false;
+        throw new Error('stream unavailable');
+      }
+      const reader = res.body.getReader();
+      let pending = new Uint8Array(0);
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        let buf = value;
+        if (pending.length) {
+          buf = new Uint8Array(pending.length + value.length);
+          buf.set(pending);
+          buf.set(value, pending.length);
+        }
+        // Only the newest complete frame matters; older ones in the same chunk are skipped.
+        let off = 0;
+        let latest = -1;
+        while (buf.length - off >= BRIDGE_FRAME_HEADER) {
+          if (buf[off] !== 0x43 || buf[off + 1] !== 0x42 || buf[off + 2] !== 0x41 || buf[off + 3] !== 0x31) {
+            off++;
+            continue;
+          }
+          const len = BRIDGE_FRAME_HEADER + (buf[off + 8] | (buf[off + 9] << 8)) + (buf[off + 10] | (buf[off + 11] << 8));
+          if (buf.length - off < len) break;
+          latest = off;
+          off += len;
+        }
+        if (latest >= 0) applyBridgeFrame(buf, latest);
+        pending = buf.slice(off);
+      }
+    } catch (_) {
+      // Bridge restarting (device switch / hibernation wake-up): retry shortly.
+    }
+    if (bridgeStreamCtl === ctl) bridgeStreamCtl = null;
+    bridgeStreamRetryAt = performance.now() + 600;
+  }
+
   async function startAutoBridge(silentOnFail = false) {
     clearError();
     try {
@@ -703,7 +782,20 @@
 
       let fetching = false;
       bridgeAudioTimer = setInterval(async () => {
-        if (fetching || audioSourceMode !== 'bridge' || !isVisualizerActive()) return;
+        if (audioSourceMode !== 'bridge') return;
+        if (!isVisualizerActive()) {
+          // Close the stream so audio-bridge can stop its FFT work while nobody watches.
+          if (bridgeStreamCtl) {
+            bridgeStreamCtl.abort();
+            bridgeStreamCtl = null;
+          }
+          return;
+        }
+        if (bridgeStreamSupported) {
+          if (!bridgeStreamCtl && performance.now() >= bridgeStreamRetryAt) runBridgeStream();
+          return;
+        }
+        if (fetching) return;
         fetching = true;
         try {
           const r = await fetch(audioUrl, { cache: 'no-store' });
@@ -1875,6 +1967,21 @@
 
     for (const f of candidates) {
       if (f < minFreq || f > maxFreq) continue;
+      // A negative Min Freq mirrors the bass on the left side (bars use |f|). "-300 Hz" labels
+      // are meaningless to read, so that zone gets a single "Bass Mirror" label instead.
+      if (f < 0) continue;
+      if (f === 0 && minFreq < 0) {
+        const ratio0 = -minFreq / Math.max(1, maxFreq - minFreq);
+        const x0 = horizontalMargin + (Math.log(1 + ratio0 * (base - 1)) / Math.log(base)) * usableWidth;
+        if (x0 - horizontalMargin > 70) {
+          ctx.save();
+          ctx.globalAlpha = 0.7;
+          ctx.fillText('Bass Mirror', (horizontalMargin + x0) / 2, rulerY + 17);
+          ctx.restore();
+          lastLabelX = x0 - minLabelGap / 2;
+        }
+        continue;
+      }
       const ratio = (f - minFreq) / Math.max(1, maxFreq - minFreq);
       const t = Math.log(1 + ratio * (base - 1)) / Math.log(base);
       const x = horizontalMargin + t * usableWidth;
@@ -2914,6 +3021,12 @@
     if (audioSourceMode === 'none') drawIdleFrame();
   });
 
+  coverThumbWrap.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      coverThumbWrap.click();
+    }
+  });
   coverThumbWrap.addEventListener('click', () => {
     bgSelect.value = 'cover';
   });
@@ -3705,7 +3818,19 @@
 
   window.addEventListener('mousemove', scheduleHudAutoHide);
   window.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    const t = e.target;
+    if (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return;
+    // Leave browser/OS shortcuts alone (Ctrl+S, Ctrl+F, Alt+F4, ...) and ignore key auto-repeat,
+    // which used to flicker panels open/closed while a key was held down.
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    if (e.key === 'Escape') {
+      // Close the top-most open panel first.
+      if (!studioPanel.classList.contains('hidden')) toggleStudioPanel();
+      else if (!lyricsPanel.classList.contains('hidden')) toggleLyricsPanel();
+      return;
+    }
+    // Space on a focused button should press that button, not toggle playback.
+    if (e.code === 'Space' && (t.tagName === 'BUTTON' || t.getAttribute('role') === 'button')) return;
     if (e.key === 'f' || e.key === 'F') toggleFullscreen();
     else if (e.key === 'h' || e.key === 'H') toggleHudVisibility();
     else if (e.key === 's' || e.key === 'S') toggleStudioPanel();
