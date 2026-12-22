@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Cobra Audio Bridge",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Mengirim info lagu (judul, artis, cover, posisi) dari situs musik ke Cobra Audio di komputer ini, plus tombol kontrol dan Lewati Iklan.",
   "minimum_chrome_version": "111",
   "host_permissions": ["http://127.0.0.1:19847/*"],

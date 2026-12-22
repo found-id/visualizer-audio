@@ -1794,6 +1794,7 @@ fn cover_rgba(data_uri: &str) -> Option<Vec<u8>> {
 struct ExtReport {
     client: String,
     tab: i64,
+    app: String,
     title: String,
     artist: String,
     album: String,
@@ -1829,7 +1830,7 @@ fn accept_ext_report(src: &mut MediaSources, r: ExtReport, now: u64) {
         title,
         artist,
         album: cut(&r.album),
-        source_app: "Browser".into(),
+        source_app: if r.app.is_empty() { "Browser".into() } else { cut(&r.app) },
         status: if r.playing { "Playing" } else { "Paused" }.into(),
         position: sane(r.position),
         duration: sane(r.duration),
@@ -2710,6 +2711,17 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     send_http(&mut s, &cors, "404 Not Found", "text/plain", b"Not Found");
 }
 
+/// Hydrogen looks for this named event before it sends anything, so it never has to try the port.
+/// The handle stays open on purpose: the event disappears together with this process.
+fn announce(name: &str) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(security: *const u8, manual_reset: i32, initial: i32, name: *const u16) -> isize;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+}
+
 fn serve_listener(listener: TcpListener, state: Arc<AppState>) {
     let (tx, rx) = mpsc::channel::<TcpStream>();
     let rx = Arc::new(Mutex::new(rx));
@@ -2792,6 +2804,7 @@ fn main() {
     // Loopback only. The old 0.0.0.0:80 listener exposed the whole laragon/www folder
     // (source code, .git, browser profile) to the local network and is gone on purpose.
     let bridge_listener = TcpListener::bind("127.0.0.1:19847").expect("Failed to bind 127.0.0.1:19847");
+    announce("Local\\CobraAudio.19847");
     serve_listener(bridge_listener, state);
 }
 

@@ -57,7 +57,8 @@
     const meta = session.metadata;
     if (!meta || !meta.title) return null;
     const el = currentPlayer();
-    const playing = el ? !el.paused && !el.ended : session.playbackState === 'playing';
+    // A restored tab can wait at 0 for ever while it says it plays; it must not take over from a real song.
+    const playing = el ? !el.paused && !el.ended && el.currentTime > 0 : session.playbackState === 'playing';
     let position = el ? finite(el.currentTime) : 0;
     let duration = el ? finite(el.duration) : 0;
     if (positionState && (!el || !duration)) {
@@ -126,7 +127,7 @@
       command(String(e.data.cmd));
     } catch (_) {}
   });
-  for (const type of ['play', 'pause', 'seeked', 'loadedmetadata', 'ended']) {
+  for (const type of ['play', 'playing', 'pause', 'seeked', 'loadedmetadata', 'ended']) {
     document.addEventListener(type, () => setTimeout(report, 30), true);
   }
   setInterval(report, 500);
