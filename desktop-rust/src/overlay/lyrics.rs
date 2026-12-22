@@ -16,6 +16,8 @@ struct RawLine {
     end_time: f64,
     text: String,
     words: Option<Vec<RawWord>>,
+    #[serde(default)]
+    sub: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,6 +35,8 @@ pub struct Line {
     pub end: f64,
     /// Empty for instrumental passages, which are drawn as breathing dots.
     pub tokens: Vec<Token>,
+    /// Translation or romanization shown below the line while it is sung.
+    pub sub: String,
 }
 
 impl Line {
@@ -101,7 +105,17 @@ pub fn parse(json: &[u8]) -> Vec<Line> {
         if !blank {
             match &r.words {
                 Some(ws) if !ws.is_empty() => {
-                    ws.iter().for_each(|w| push_word(&mut tokens, w.text.trim(), w.start, w.end.max(w.start + 0.05)))
+                    for w in ws {
+                        let first = tokens.len();
+                        push_word(&mut tokens, w.text.trim(), w.start, w.end.max(w.start + 0.05));
+                        // Timed syllables of Chinese/Japanese words are not separated by real spaces.
+                        let cjk = |t: Option<&Token>, last: bool| {
+                            t.and_then(|t| if last { t.text.chars().last() } else { t.text.chars().next() }).is_some_and(is_cjk)
+                        };
+                        if first > 0 && cjk(tokens.get(first - 1), true) && cjk(tokens.get(first), false) {
+                            tokens[first].glue = true;
+                        }
+                    }
                 }
                 _ => tokens = estimate_words(&r.text, r.time, next.unwrap_or(r.end_time)),
             }
@@ -110,15 +124,15 @@ pub fn parse(json: &[u8]) -> Vec<Line> {
         let timed = r.words.as_ref().is_some_and(|w| !w.is_empty());
 
         if i == 0 && r.time > 2.5 {
-            out.push(Line { start: f64::MIN, end: r.time, tokens: Vec::new() });
+            out.push(Line { start: f64::MIN, end: r.time, tokens: Vec::new(), sub: String::new() });
         }
-        out.push(Line { start: r.time, end: r.end_time, tokens });
+        out.push(Line { start: r.time, end: r.end_time, tokens, sub: r.sub.clone() });
         if let Some(n) = next {
             if !blank && timed && n - sung_until > MIN_BREAK {
                 if let Some(l) = out.last_mut() {
                     l.end = l.end.min(sung_until + 0.5);
                 }
-                out.push(Line { start: sung_until + 0.5, end: n, tokens: Vec::new() });
+                out.push(Line { start: sung_until + 0.5, end: n, tokens: Vec::new(), sub: String::new() });
             }
         }
     }
@@ -160,6 +174,13 @@ mod tests {
         let l = parse(r#"[{"time":0,"endTime":4,"text":"君の名は。 love","words":null}]"#.as_bytes());
         let t: Vec<_> = l[0].tokens.iter().map(|t| (t.text.as_str(), t.glue)).collect();
         assert_eq!(t, [("君", false), ("の", true), ("名", true), ("は。", true), ("love", false)]);
+    }
+
+    #[test]
+    fn timed_cjk_syllables_are_joined() {
+        let l = parse(r#"[{"time":0,"endTime":4,"text":"抱き しめ ok","words":[{"text":"抱き","start":0,"end":1},{"text":"しめ","start":1,"end":2},{"text":"ok","start":2,"end":3}]}]"#.as_bytes());
+        let g: Vec<_> = l[0].tokens.iter().map(|t| t.glue).collect();
+        assert_eq!(g, [false, true, true, true, false]);
     }
 
     #[test]

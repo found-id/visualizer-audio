@@ -40,7 +40,12 @@
 
   const lyricPrevEl = document.getElementById('lyric-prev');
   const lyricCurrEl = document.getElementById('lyric-curr');
+  const lyricSublineCinema = document.getElementById('lyric-subline-cinema');
   const lyricNextEl = document.getElementById('lyric-next');
+  const lyricTransModeSelect = document.getElementById('lyric-trans-mode-select');
+  const lyricTransLangSelect = document.getElementById('lyric-trans-lang-select');
+  let lyricTransMode = 'off'; // stored in the overlay config, so Studio and overlay always agree
+  let lyricTransLang = 'id';
   const lyricsScrollBody = document.getElementById('lyrics-scroll-body');
   const lyricsStatusBadge = document.getElementById('lyrics-status-badge');
   const lyricsQueryInput = document.getElementById('lyrics-query-input');
@@ -947,11 +952,60 @@
     return lines;
   }
 
+  function getLineSubText(lineObj) {
+    if (!lineObj || typeof lineObj !== 'object' || lyricTransMode === 'off') return '';
+    const rom = lineObj.romanized || '';
+    const tr = lineObj.translated || '';
+    if (lyricTransMode === 'romanized') return rom;
+    if (lyricTransMode === 'translated') return tr;
+    if (lyricTransMode === 'both') {
+      if (rom && tr) return `${rom} • ${tr}`;
+      return rom || tr;
+    }
+    return '';
+  }
+
+  function hasNonLatinText(str) {
+    return /[^\u0000-\u024F\u1E00-\u1EFF\s\d\p{P}\p{S}]/u.test(str || '');
+  }
+
+  async function maybeTranslateLyrics() {
+    if (lyricTransMode === 'off' || parsedLyrics.length === 0) return;
+    if (!parsedLyrics.some((l) => hasNonLatinText(l.text))) return;
+    const trackSnapshot = currentMedia.trackKey;
+    const langSnapshot = lyricTransLang;
+    try {
+      const res = await fetch(`${BRIDGE_MEDIA_URL}/api/translate-lyrics`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lines: parsedLyrics.map((l) => l.text || ''),
+          targetLang: langSnapshot,
+        }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || !data.ok || !data.hasNonLatin) return;
+      if (currentMedia.trackKey !== trackSnapshot || lyricTransLang !== langSnapshot) return;
+      const rom = Array.isArray(data.romanized) ? data.romanized : [];
+      const tr = Array.isArray(data.translated) ? data.translated : [];
+      parsedLyrics.forEach((line, i) => {
+        line.romanized = rom[i] || '';
+        line.translated = tr[i] || '';
+      });
+      renderLyricsList();
+      activeLyricIdx = -1;
+      updateLiveTimelineAndLyrics();
+      scrollActiveLyricIntoCenter(true);
+    } catch (_) {}
+  }
+
   function buildWordSpans(container, lineObjOrText) {
     container.innerHTML = '';
     const isObj = lineObjOrText && typeof lineObjOrText === 'object';
-    const text = isObj ? lineObjOrText.text || '' : String(lineObjOrText || '');
-    const explicitWords = isObj && Array.isArray(lineObjOrText.words) ? lineObjOrText.words : null;
+    const useReplace = isObj && lyricTransMode === 'replace' && lineObjOrText.translated;
+    const text = useReplace ? lineObjOrText.translated : isObj ? lineObjOrText.text || '' : String(lineObjOrText || '');
+    const explicitWords = !useReplace && isObj && Array.isArray(lineObjOrText.words) ? lineObjOrText.words : null;
     const words = explicitWords ? explicitWords.map((w) => w.text) : text.split(/\s+/).filter(Boolean);
 
     if (words.length === 0) {
@@ -993,6 +1047,13 @@
       div.className = 'lyric-item dof-far';
       div.dataset.idx = idx;
       buildWordSpans(div, line);
+      const subTxt = getLineSubText(line);
+      if (subTxt) {
+        const subEl = document.createElement('div');
+        subEl.className = 'lyric-subline';
+        subEl.textContent = subTxt;
+        div.appendChild(subEl);
+      }
       if (isSyncedLyrics) {
         div.addEventListener('click', () => {
           sendMediaControl('seek', Math.max(0, line.time - lyricOffsetSec));
@@ -1038,6 +1099,7 @@
     renderLyricsList();
     updateLiveTimelineAndLyrics();
     scrollActiveLyricIntoCenter(true);
+    maybeTranslateLyrics();
   }
 
   function populateCandidateSelector(candidates) {
@@ -1258,9 +1320,28 @@
       writeOverlayConfig(config);
       if (config.clickThroughHotkey) clickThroughHotkey = config.clickThroughHotkey;
       syncClickThroughHotkeyUi();
+      setLyricTranslation(config.transMode || 'off', config.transLang || 'id');
     } catch (_) {
       overlayConfigLoaded = false;
     }
+  }
+
+  function setLyricTranslation(mode, lang) {
+    if (lang !== lyricTransLang) {
+      parsedLyrics.forEach((l) => {
+        delete l.romanized;
+        delete l.translated;
+      });
+    }
+    lyricTransMode = mode;
+    lyricTransLang = lang;
+    lyricTransModeSelect.value = mode;
+    lyricTransLangSelect.value = lang;
+    if (parsedLyrics.length === 0) return;
+    renderLyricsList();
+    updateLiveTimelineAndLyrics();
+    scrollActiveLyricIntoCenter(true);
+    maybeTranslateLyrics();
   }
 
   // Lyrics the user picked or searched by hand also replace the ones in the overlay.
@@ -1525,6 +1606,11 @@
         void lyricCurrEl.offsetWidth;
         cachedCinemaWords = buildWordSpans(lyricCurrEl, idx >= 0 ? parsedLyrics[idx] : '♪');
         lyricCurrEl.classList.add('line-enter');
+        if (lyricSublineCinema) {
+          const subTxt = idx >= 0 ? getLineSubText(parsedLyrics[idx]) : '';
+          lyricSublineCinema.textContent = subTxt;
+          lyricSublineCinema.classList.toggle('hidden', !subTxt);
+        }
 
         for (let i = 0; i < cachedLyricItems.length; i++) {
           const el = cachedLyricItems[i];
@@ -3601,6 +3687,12 @@
     if (currentMedia.title) {
       fetchLyricsForTrack(currentMedia.title, currentMedia.artist, currentMedia.duration, true, currentMedia.album);
     }
+  });
+  [lyricTransModeSelect, lyricTransLangSelect].forEach((el) => {
+    el.addEventListener('change', () => {
+      setLyricTranslation(lyricTransModeSelect.value, lyricTransLangSelect.value);
+      pushOverlayConfig({ transMode: lyricTransMode, transLang: lyricTransLang });
+    });
   });
   btnLyricsCinemaToggle.addEventListener('click', () => {
     cinemaLyricsToggle.checked = !cinemaLyricsToggle.checked;

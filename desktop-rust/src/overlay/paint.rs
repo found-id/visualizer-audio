@@ -83,7 +83,12 @@ pub fn install_fonts(ctx: &egui::Context, need: Scripts) {
     let win = r"C:\Windows\Fonts\";
     let mut load = |name: &str, paths: &[String]| -> Option<String> {
         let bytes = paths.iter().find_map(|p| fs::read(p).ok())?;
-        fonts.font_data.insert(name.into(), FontData::from_owned(bytes));
+        let mut data = FontData::from_owned(bytes);
+        if name == "jp" {
+            // Yu Gothic's metrics place its glyphs a third of an em too high next to Latin text.
+            data.tweak.y_offset_factor = 0.33;
+        }
+        fonts.font_data.insert(name.into(), data);
         Some(name.into())
     };
     let mut reg: Vec<String> = Vec::new();
@@ -132,8 +137,9 @@ pub fn text(p: &Painter, galley: Arc<Galley>, center: Pos2, scale: f32, color: C
         return;
     }
     let size = galley.size();
+    let galley_min = galley.rect.min.to_vec2();
     let mut shape = Shape::Text(TextShape::new(Pos2::ZERO, galley, color));
-    let pos = center - size * scale * 0.5;
+    let pos = center - (galley_min + size * 0.5) * scale;
     if (scale - 1.0).abs() > 0.001 {
         shape.transform(TSTransform::new(pos.to_vec2(), scale));
     } else {
@@ -333,5 +339,26 @@ pub fn icon(p: &Painter, kind: Icon, c: Pos2, k: f32, col: Color32) {
             p.line_segment([at(6.4, 3.2), at(6.4, -6.8)], Stroke::new(1.8 * k, col));
             p.line_segment([at(-1.8, -5.5), at(6.9, -6.8)], Stroke::new(2.4 * k, col));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_glyphs_sit_on_the_latin_line() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, Scripts { han: true, kana: true, hangul: true });
+        let mut out = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let mid = |s: &str| {
+                ctx.fonts(|f| f.layout_no_wrap(s.into(), bold(40.0), Color32::WHITE)).mesh_bounds.center().y / 40.0
+            };
+            let latin = mid("H");
+            out = ["\u{56fd}", "\u{3042}", "\u{8fd9}", "\u{d55c}"].map(|s| (s, mid(s) - latin)).to_vec();
+        });
+        println!("{out:?}");
+        assert!(out.iter().all(|(_, d)| d.abs() < 0.06), "{out:?}");
     }
 }

@@ -9,23 +9,23 @@ Dokumen ini merangkum arsitektur teknis, alur data real-time, serta optimasi per
 | Layer | Komponen | Bahasa / Teknologi | Peran Utama |
 | :--- | :--- | :--- | :--- |
 | **Audio Engine** | `desktop-rust/src/bin/audio-bridge.rs` | Rust (`cpal`, `rustfft`) | Menangkap audio output Windows via WASAPI Loopback, menghitung FFT 8192-point, dan melayani data spektrum di `http://127.0.0.1:19848`. |
-| **Media & Lyrics Bridge** | `server.js` + `smtc-worker.ps1` | Node.js + PowerShell WinRT | Membaca Windows SMTC (*title, artist, album, cover art, timeline*), melakukan *music-priority scoring*, mengambil lirik paralel (Unison, LRCLIB, KuGou), dan melayani API di `http://127.0.0.1:19847`. |
-| **Desktop Launcher** | `desktop-rust/src/bin/studio-launcher.rs` (`Cobra Audio.exe`) | Rust + Win32 API | Menjalankan `server.js`, membuka jendela aplikasi mandiri bebas address bar, dan menjaga *single-instance focus*. |
-| **Game Lyrics Overlay** | `desktop-rust/src/bin/lyrics-overlay.rs` | Rust (`eframe`/`egui`) + Win32 GDI | Jendela transparan *always-on-top* dengan *Real Backdrop Blur*, 3–12 bar spectrum, font **Satoshi + CJK**, dan animasi kata per kata. |
+| **Media & Lyrics Bridge** | `cobra-backend.rs` + `smtc-worker.ps1` (cadangan: `server.js`) | Rust + PowerShell WinRT | Membaca Windows SMTC (*title, artist, album, cover art, timeline*), melakukan *music-priority scoring*, mengambil lirik paralel (Unison, LRCLIB, KuGou), dan melayani API di `http://127.0.0.1:19847`. |
+| **Desktop Launcher** | `desktop-rust/src/bin/studio-launcher.rs` (`Cobra Audio.exe`) | Rust + Win32 API | Menjalankan `cobra-backend.exe`, membuka jendela aplikasi mandiri bebas address bar, dan menjaga *single-instance focus*. |
+| **Game Lyrics Overlay** | `desktop-rust/src/bin/lyrics-overlay.rs` + `src/overlay/*` | Rust (`eframe`/`egui`) + Win32 GDI | Jendela transparan *always-on-top* dengan *Real Backdrop Blur*, 3–12 bar spectrum, font **Satoshi + CJK**, dan animasi kata per kata. |
 | **Studio Web UI** | `index.html`, `style.css`, `app.js` | HTML5 Canvas, CSS Liquid Glass, JS | Visualizer spektrum penuh, panel pengaturan, dan manajemen preset (CRUD) berbasis `localStorage`. |
 
 ---
 
 ## 2. Alur Data Real-Time
-1. **Audio Spectrum**: `audio-bridge.exe` → HTTP JSON (`127.0.0.1:19848`) → dikonsumsi oleh `app.js` (saat Studio aktif) dan `lyrics-overlay.exe` (3–12 bar logaritmik Bass–High Voice).
+1. **Audio Spectrum**: `audio-bridge.exe` → koneksi persisten `/stream` (Studio) dan `/low-stream` (overlay).
 2. **Metadata & Cover**: `smtc-worker.ps1` → `stdout` JSON ke `server.js` → `latestMedia` + file `.overlay-cover.rgba` (`96×96` center-cropped) → `/api/overlay-feed` & `/api/overlay-cover`.
-3. **Sinkronisasi Lirik**: `server.js` melakukan *fast-path race* ke Unison, LRCLIB, dan KuGou (`~200–600ms`), lalu menyalurkan lirik ke `app.js` dan `lyrics-overlay.exe`.
+3. **Sinkronisasi Lirik**: backend bertanya ke semua penyedia sekaligus dan langsung memakai hasil yang sudah bagus. Overlay mengunduh lirik sekali per lagu (`/api/overlay-lyrics`, dipicu perubahan `lyrics_version`), lalu menganimasikannya dari jam lokal.
 
 ---
 
 ## 3. Optimasi Resource & Stabilitas
 - **Auto-Hibernation**: Saat Cobra Studio di-minimize/ditutup (`> 8 detik`) dan spectrum overlay dimatikan, `server.js` otomatis menghentikan `audio-bridge.exe` dan `app.js` menghentikan *render loop* (`~0%` CPU).
-- **Galley Caching (`lyrics-overlay.rs`)**: Setiap kata lirik hanya di-*shape* 1 kali menggunakan `Color32::PLACEHOLDER` dan `base_w` slot tetap agar tidak menggeser kata di sebelahnya.
+- **Skala lewat mesh**: teks di-*layout* pada satu ukuran dan diskalakan sebagai mesh, jadi animasi tidak membuat ulang glyph di setiap frame. Font CJK (10–20 MB per berkas) dimuat hanya saat lagunya butuh.
 - **Anti-Blink Track Sync**: `/api/overlay-feed` selalu membaca judul/artis langsung dari `latestMedia` SMTC dan langsung me-reset state saat `trackKey` berubah.
 
 ---
@@ -40,3 +40,13 @@ Dokumen ini merangkum arsitektur teknis, alur data real-time, serta optimasi per
 - `GET /stream` (`127.0.0.1:19848`): satu koneksi persisten berisi frame biner ~60 fps — `"CBA1" | sampleRate u32 | nFreq u16 | nWave u16 | freq[] | wave[]` (little endian). Menggantikan ~60 request JSON per detik dari Studio.
 - `GET /low`: 256 byte bin FFT terendah untuk spektrum Game Overlay. Saat hanya overlay yang aktif, bridge cukup menghitung 256 bin dan tidak membuat JSON sama sekali.
 - `GET /` (JSON) dan `GET /bass` tetap ada untuk kompatibilitas.
+- `GET /low-stream`: koneksi persisten berisi frame 256 byte (~60 fps) untuk overlay. Saat sistem hening, bridge mengirim nol supaya bar turun, bukan membeku.
+
+## 6. Overlay: aturan penting
+- **Thread terpisah**: `ui`, `feed`, `spectrum`, `input` (hotkey, tembus klik, drag; 14 ms), dan `blur`. Jangan memindahkan hotkey atau screen capture ke thread lain yang bisa menunggu jaringan.
+- **Gaya window** diatur di `overlay/win.rs`, bukan lewat winit: `WS_EX_NOACTIVATE` membuat overlay tidak pernah mencuri fokus game.
+- **Warna semi-transparan** selalu lewat `paint::rgba`. `Color32::from_rgba_unmultiplied` membuat alpha kecil terlalu terang.
+- **Config**: backend pemiliknya (`.overlay-config.json`). Studio memuatnya sekali lalu hanya mengirim perubahan pengguna. Setting baru ditambahkan di `OVERLAY_FIELDS` (`app.js`), `OverlayConfig` + feed (`cobra-backend.rs`), dan `parse_feed` (`overlay/net.rs`).
+- **Posisi drag** disimpan di `.overlay-pos` dan kembali ke awal saat posisi diganti atau di-reset.
+- **Terjemahan / romanisasi**: hanya untuk lirik non-Latin dan hanya saat dinyalakan. Teks lirik dikirim ke Google Translate.
+- Backend keluar sendiri setelah 10 menit tanpa Studio maupun overlay.

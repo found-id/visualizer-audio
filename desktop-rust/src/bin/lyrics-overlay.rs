@@ -323,6 +323,13 @@ struct Laid {
     /// (token index, galley, centre relative to the block centre)
     items: Vec<(usize, Arc<Galley>, Vec2)>,
     size: Vec2,
+    sub: Option<Arc<Galley>>,
+}
+
+impl Laid {
+    fn sub_h(&self) -> f32 {
+        self.sub.as_ref().map_or(0.0, |g| g.size().y + 3.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -451,7 +458,7 @@ impl App {
         }
         let ppp = ctx.pixels_per_point();
         let row = 21.5 * 1.24 * cfg.scale;
-        let mut h = row * 3.4 + 24.0 + 36.0;
+        let mut h = row * 4.2 + 24.0 + 36.0;
         if cfg.show_prev_next {
             h += 2.0 * (row * SUB * 2.0 + 12.0 * cfg.scale);
         }
@@ -521,16 +528,22 @@ impl App {
                 .split(' ')
                 .map(|w| Token { text: w.into(), start: f64::MIN, end: f64::MIN, glue: false })
                 .collect();
-            Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens }])
+            Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens, sub: String::new() }])
         };
-        self.lines_key = key;
+        let old = std::mem::replace(&mut self.lines_key, key);
+        let old_lines = std::mem::take(&mut self.lines);
         self.lines = match kind {
             0 => real,
             1 => note("Menunggu musik"),
-            2 => Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens: Vec::new() }]),
+            2 => Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens: Vec::new(), sub: String::new() }]),
             3 => note("Lirik tersinkron tidak tersedia"),
             _ => Arc::default(),
         };
+        // A translation arriving for the lyrics already on screen must not restart the animation.
+        let same = |(a, b): (&Line, &Line)| a.start == b.start;
+        if old.1 == 0 && kind == 0 && old_lines.len() == self.lines.len() && old_lines.iter().zip(self.lines.iter()).all(same) {
+            return;
+        }
         self.poses.clear();
         self.from.clear();
         self.state = (usize::MAX, None);
@@ -542,7 +555,7 @@ impl App {
         let space = one(" ").size().x.max(size * 0.24);
         let row_h = size * 1.24;
         if line.is_break() {
-            return Laid { items: Vec::new(), size: Vec2::new(size * 2.4, row_h) };
+            return Laid { items: Vec::new(), size: Vec2::new(size * 2.4, row_h), sub: None };
         }
         let galleys: Vec<_> = line.tokens.iter().map(|t| one(&t.text)).collect();
         // Balanced wrapping: "one long row + a single orphan word" reads badly.
@@ -570,7 +583,13 @@ impl App {
             let y = (r as f32 + 0.5) * row_h - size.y * 0.5;
             items.extend(row.into_iter().map(|(i, g, x)| (i, g, Vec2::new(x - widths[r] * 0.5, y))));
         }
-        Laid { items, size }
+        let sub = (!line.sub.is_empty()).then(|| {
+            let mut job = LayoutJob::simple(line.sub.clone(), paint::regular(font.size * 0.6), Color32::PLACEHOLDER, max_w);
+            job.halign = egui::Align::Center;
+            job.wrap.max_rows = 2;
+            p.layout_job(job)
+        });
+        Laid { items, size, sub }
     }
 
     /// Returns the seconds until the next frame is needed, if any.
@@ -592,7 +611,9 @@ impl App {
         let s = cfg.scale;
         let base = 21.5 * s;
         let max_w = area.width() - 28.0;
-        let gap = 7.0 * s;
+        // Separate capsules need room for their own padding.
+        let capsules = cfg.lyrics_bg && cfg.lyrics_bg_mode == BgMode::Capsule;
+        let gap = 7.0 * s + if capsules { 9.0 } else { 0.0 };
         let lo = idx.saturating_sub(2);
         let hi = (idx + 2).min(lines.len() - 1);
         let laid: Vec<Laid> = (lo..=hi).map(|i| Self::lay(p, &lines[i], base, max_w)).collect();
@@ -601,7 +622,8 @@ impl App {
         // Resting positions of the current state.
         let pn = cfg.show_prev_next && real;
         let prev = idx.checked_sub(1).filter(|i| Some(*i) != duet);
-        let (h_prev, h_cur, h_next) = (height(prev) * SUB, height(Some(idx)), height(Some(idx + 1)) * SUB);
+        let (h_prev, h_main, h_next) = (height(prev) * SUB, height(Some(idx)), height(Some(idx + 1)) * SUB);
+        let h_cur = h_main + laid[idx - lo].sub_h();
         let h_duet = duet.map_or(0.0, |d| height(Some(d)) * 0.86 + gap * 0.6);
         let top = if cfg.pos == "bottom" {
             area.bottom() - if pn { h_next + gap } else { 0.0 } - h_duet - h_cur
@@ -611,7 +633,7 @@ impl App {
         let side = if pn { 0.5 } else { 0.0 };
         let target = |i: usize| -> Pose {
             if i == idx {
-                Pose { y: top + h_cur * 0.5, scale: 1.0, alpha: 1.0 }
+                Pose { y: top + h_main * 0.5, scale: 1.0, alpha: 1.0 }
             } else if Some(i) == duet {
                 Pose { y: top + h_cur + h_duet * 0.5 + gap * 0.3, scale: 0.86, alpha: 0.92 }
             } else if i < idx {
@@ -672,6 +694,11 @@ impl App {
                 busy |= i == idx && (self.clock_run || !real);
                 Self::draw_dots(p, cfg, line, center, base * 0.17 * pose.scale, a, if real { t } else { self.wall(now) }, real);
                 continue;
+            }
+            if let Some(g) = laid[i - lo].sub.as_ref().filter(|_| i == idx) {
+                let y = pose.y + laid[i - lo].size.y * 0.5 * pose.scale + 1.0 + g.size().y * 0.5;
+                let fx = TextFx { shadow: cfg.shadow, outline: cfg.text_outline as u8 as f32, ..Default::default() };
+                paint::text(p, Arc::clone(g), Pos2::new(center.x, y), 1.0, rgba(cfg.text_color, a * focus * 0.82), s.max(0.8), fx);
             }
             busy |= self.draw_line(p, cfg, line, &laid[i - lo], center, pose.scale, a, focus, t);
         }
@@ -776,7 +803,12 @@ impl App {
         };
         let line_rect = |i: usize, q: &Pose, pad: Vec2| {
             let size = laid[i - lo].size * q.scale + pad;
-            Rect::from_center_size(Pos2::new(area.center().x, q.y), Vec2::new(size.x.min(area.width()), size.y))
+            let mut r = Rect::from_center_size(Pos2::new(area.center().x, q.y), Vec2::new(size.x.min(area.width()), size.y));
+            if let Some(g) = laid[i - lo].sub.as_ref().filter(|_| i == self.state.0) {
+                r.max.y += laid[i - lo].sub_h();
+                r = r.expand2(Vec2::new(((g.size().x + pad.x - r.width()) * 0.5).max(0.0), 0.0));
+            }
+            r
         };
         if cfg.lyrics_bg_mode == BgMode::Capsule {
             let mut all: Option<Rect> = None;
@@ -1031,6 +1063,7 @@ impl eframe::App for App {
             need.scan(&self.track);
             // Cheap: stops mattering once the fonts are in.
             self.lines.iter().flat_map(|l| &l.tokens).for_each(|t| need.scan(&t.text));
+            self.lines.iter().for_each(|l| need.scan(&l.sub));
             if need != self.scripts {
                 self.scripts = need;
                 paint::install_fonts(ctx, need);

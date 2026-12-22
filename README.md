@@ -25,7 +25,8 @@
   - **3–12 Bar Bass-to-High-Voice Spectrum**: Visual spektrum mini responsif langsung di control bar overlay.
   - **Font Satoshi + CJK Fallback**: Mendukung penuh lirik berbahasa Inggris, Indonesia, Mandarin, Jepang, dan Korea.
   - **Preset Bawaan & CRUD Manajemen Preset**: Simpan, perbarui, rename, dan hapus preset kustom Anda sendiri.
-- **🎙️ Better Lyrics Engine (`server.js`)**: Mengambil lirik *word-sync* dan *line-sync* secara paralel dari **Unison**, **LRCLIB**, dan **KuGou**.
+- **🌏 Terjemahan & Romanisasi**: Baris arti (Indonesia/Inggris) atau romanisasi di bawah lirik non-Latin, di Studio dan overlay.
+- **🎙️ Better Lyrics Engine (`cobra-backend.rs`)**: Mengambil lirik *word-sync* dan *line-sync* secara paralel dari **Unison**, **LRCLIB**, dan **KuGou**.
 - **🪟 Smart Windows SMTC (`smtc-worker.ps1`)**: Mendeteksi Spotify, YouTube Music, Apple Music, dan browser secara otomatis dengan filter **Fokus App Musik** (anti sound effect / audio in-game).
 - **🔋 Auto-Hibernation**: Otomatis menghemat CPU/RAM/GPU saat Studio diminimize dan hanya overlay yang berjalan.
 
@@ -56,6 +57,8 @@ Jalankan **`Cobra Audio.exe`** (atau `node server.js` lalu buka `http://127.0.0.
 | :--- | :--- |
 | **`G`** | Buka / Tutup **Game Lyrics Overlay** |
 | **`Alt + O`** / **`Ctrl + Shift + L`** | Hide / Show Overlay secara **Global** (di atas game) |
+| **`Alt + T`** (bisa diganti) | Tembus klik: overlay tidak menangkap mouse sama sekali |
+| **`Ctrl + Alt` + drag** | Pindahkan overlay dari bagian mana pun |
 | **`L`** | Buka / Tutup Panel Lirik |
 | **`S`** | Buka / Tutup Panel Pengaturan Studio |
 | **`F`** | Masuk / Keluar Mode Fullscreen |
