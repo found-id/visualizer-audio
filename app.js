@@ -1509,7 +1509,7 @@
       if (!data.active) {
         currentMedia.active = false;
         playerTitle.textContent = 'Tidak ada media aktif';
-        playerArtist.textContent = 'Putar lagu di Spotify / YouTube / Browser';
+        playerArtist.textContent = 'Putar lagu. Browser tidak terdeteksi? Pasang ekstensi Cobra (lihat README)';
         setPlayPauseIcon(false);
         return;
       }
@@ -3427,14 +3427,35 @@
       renameBtn.addEventListener('click', () => {
         const cur = loadCustomOverlayPresets();
         if (!cur[idx]) return;
-        const nextName = prompt('Ganti nama preset overlay:', cur[idx].name);
-        if (!nextName || !nextName.trim()) return;
-        const trimmed = nextName.trim().slice(0, 32);
-        cur[idx].name = trimmed;
-        saveCustomOverlayPresets(cur);
-        if (activeOverlayPresetName === item.name) activeOverlayPresetName = trimmed;
-        renderCustomOverlayPresets();
-        showOverlayPresetFeedback(`Nama diubah: ${trimmed}`);
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'text-input';
+        input.maxLength = 32;
+        input.value = cur[idx].name;
+        input.setAttribute('aria-label', 'Nama preset');
+        let done = false;
+        const finish = (save) => {
+          if (done) return;
+          done = true;
+          const presets = loadCustomOverlayPresets();
+          const name = input.value.trim();
+          if (save && name && presets[idx] && name !== presets[idx].name) {
+            if (activeOverlayPresetName === presets[idx].name) activeOverlayPresetName = name;
+            presets[idx].name = name;
+            saveCustomOverlayPresets(presets);
+            showOverlayPresetFeedback(`Nama diubah: ${name}`);
+          }
+          renderCustomOverlayPresets();
+        };
+        input.addEventListener('keydown', (ev) => {
+          ev.stopPropagation(); // Studio's own shortcuts
+          if (ev.key === 'Enter') finish(true);
+          if (ev.key === 'Escape') finish(false);
+        });
+        input.addEventListener('blur', () => finish(true));
+        applyBtn.replaceWith(input);
+        input.focus();
+        input.select();
       });
 
       const delBtn = document.createElement('button');

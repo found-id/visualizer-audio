@@ -1,22 +1,46 @@
 {
   "manifest_version": 3,
-  "name": "Cobra Audio - YouTube Ad Skip Bridge",
-  "version": "1.0.0",
-  "description": "Menampilkan tombol Lewati Iklan YouTube/YouTube Music di Cobra Audio Studio & Game Overlay.",
-  "host_permissions": [
-    "http://127.0.0.1:19847/*"
-  ],
-  "background": {
-    "service_worker": "background.js"
-  },
+  "name": "Cobra Audio Bridge",
+  "version": "2.0.0",
+  "description": "Mengirim info lagu (judul, artis, cover, posisi) dari situs musik ke Cobra Audio di komputer ini, plus tombol kontrol dan Lewati Iklan.",
+  "minimum_chrome_version": "111",
+  "host_permissions": ["http://127.0.0.1:19847/*"],
+  "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
       "matches": [
         "https://www.youtube.com/*",
-        "https://music.youtube.com/*"
+        "https://music.youtube.com/*",
+        "https://open.spotify.com/*",
+        "https://soundcloud.com/*",
+        "https://music.apple.com/*",
+        "https://tidal.com/*",
+        "https://listen.tidal.com/*",
+        "https://www.deezer.com/*",
+        "https://music.amazon.com/*",
+        "https://*.bandcamp.com/*",
+        "https://www.joox.com/*"
+      ],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*",
+        "https://open.spotify.com/*",
+        "https://soundcloud.com/*",
+        "https://music.apple.com/*",
+        "https://tidal.com/*",
+        "https://listen.tidal.com/*",
+        "https://www.deezer.com/*",
+        "https://music.amazon.com/*",
+        "https://*.bandcamp.com/*",
+        "https://www.joox.com/*"
       ],
       "js": ["content.js"],
-      "run_at": "document_idle"
+      "run_at": "document_start"
     }
   ]
 }

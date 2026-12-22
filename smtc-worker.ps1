@@ -31,6 +31,7 @@ $coverRefreshUntil = [DateTimeOffset]::MinValue
 $coverVersion = 0
 $tickCount = 0
 $emptyTitleStreak = 0
+$emptySince = [DateTimeOffset]::UtcNow
 
 $cmdQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 $stdinAction = {
@@ -96,6 +97,8 @@ function Score-MediaSession {
     if ($appId -eq $stickyApp -and $statusStr -eq "Playing") { $score += 15 }
 
     if ($scope -eq "music") {
+        # Notification sounds of other apps show up as short media without an artist.
+        if ($artistStr.Length -eq 0 -and $durSec -gt 0 -and $durSec -lt 45.0) { return -9999 }
         $isMusicPlayer = $low -match "spotify|youtubemusic|youtube music|applemusic|apple\.music|itunes|tidal|foobar|aimp|musicbee|deezer|soundcloud|amazonmusic|vlc|potplayer|winamp|groove|zunemusic"
         $isBrowser = $low -match "brave|chrome|msedge|firefox|opera|vivaldi"
         if ($isMusicPlayer) {
@@ -164,7 +167,16 @@ while ($true) {
             }
         }
 
-        if ($null -eq $session -and ($preferredScope -eq "music" -or $preferredScope -eq "auto")) {
+        # An empty list can also mean the Windows media service restarted: ask for a new manager.
+        if ($sessionsList.Count -gt 0) {
+            $emptySince = [DateTimeOffset]::UtcNow
+        } elseif (([DateTimeOffset]::UtcNow - $emptySince).TotalSeconds -gt 10) {
+            $emptySince = [DateTimeOffset]::UtcNow
+            $fresh = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+            if ($fresh) { $mgr = $fresh }
+        }
+
+        if ($null -eq $session -and $sessionsList.Count -eq 0 -and ($preferredScope -eq "music" -or $preferredScope -eq "auto")) {
             $session = $mgr.GetCurrentSession()
         }
         if ($null -ne $session -and $session.SourceAppUserModelId) {

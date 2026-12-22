@@ -233,6 +233,11 @@ fn main() {
         .arg("--no-default-browser-check")
         .arg("--disable-translate")
         .arg("--disable-infobars")
+        // Studio is an app window, not a browser: no account sign-in, sync or "restore pages" popups.
+        .arg("--disable-sync")
+        .arg("--allow-browser-signin=false")
+        .arg("--hide-crash-restore-bubble")
+        .arg("--disable-notifications")
         .arg("--disable-features=Translate,TranslateUI,msEdgeTranslate,msEdgeSidebarV2")
         .spawn()
     {

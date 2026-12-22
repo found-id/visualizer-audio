@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -360,9 +360,29 @@ impl LyricsCache {
     }
 }
 
+/// Where song info can come from. `publish_media` picks one of them for everybody else.
+#[derive(Default)]
+struct MediaSources {
+    /// Windows media session (smtc-worker.ps1).
+    smtc: MediaState,
+    /// Music tab reported by the browser extension. Works in browsers that do not talk to Windows.
+    ext: MediaState,
+    ext_tab: (String, i64),
+    /// Cover of the extension's song: (image address, data URI once loaded).
+    ext_art: (String, String),
+    /// Button presses waiting for the extension.
+    ext_cmds: Vec<(String, i64, String)>,
+    /// Cover found online for a song that came without one: (track key, data URI).
+    found_cover: (String, String),
+    /// Current track without cover, and since when.
+    bare_since: (String, u64),
+}
+
 struct AppState {
     workspace: PathBuf,
     media: Mutex<MediaState>,
+    sources: Mutex<MediaSources>,
+    ext_wake: Condvar,
     overlay: Mutex<OverlayConfig>,
     /// Until when a pending next/prev is shown as loading.
     nav_until_ms: AtomicU64,
@@ -867,6 +887,18 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn encode_base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i > c.len() { '=' } else { ABC[(v >> (18 - 6 * i) & 63) as usize] as char });
+        }
+    }
+    out
 }
 
 fn score_lyrics_candidate(c: &LyricsCandidate, meta: &TrackMeta, target_dur: f64) -> i32 {
@@ -1607,6 +1639,223 @@ fn stop_overlay_process(state: &AppState) {
     *guard = None;
 }
 
+/// A playing tab reports every second. A paused one in the background only once a minute.
+fn ext_alive(ext: &MediaState, now: u64) -> bool {
+    let age = now.saturating_sub(ext.updated_at_ms);
+    ext.active && age < if ext.status == "Playing" { 6_000 } else { 130_000 }
+}
+
+/// Whether the browser extension's song should be shown instead of what Windows reports.
+fn prefer_ext(smtc: &MediaState, ext: &MediaState, scope: &str, now: u64) -> bool {
+    if !ext_alive(ext, now) || !matches!(scope, "music" | "auto") {
+        return false;
+    }
+    if !smtc.active {
+        return true;
+    }
+    let playing = |m: &MediaState| m.status == "Playing";
+    match (playing(ext), playing(smtc)) {
+        (true, false) => true,
+        (false, true) => false,
+        // Both: usually the same tab seen twice, and the extension knows it better. A real music
+        // app stays on top.
+        _ => {
+            let app = smtc.source_app.to_lowercase();
+            !["spotify", "itunes", "applemusic", "tidal", "foobar", "aimp", "musicbee", "deezer", "vlc", "winamp"]
+                .iter()
+                .any(|p| app.contains(p))
+        }
+    }
+}
+
+/// Chooses the current song and hands it to Studio and the overlay.
+fn publish_media(state: &Arc<AppState>) {
+    let now = now_ms();
+    let scope = state.media_scope.lock().unwrap().clone();
+    let mut wanted_cover = None;
+    let track_changed = {
+        let mut src = state.sources.lock().unwrap();
+        let src = &mut *src;
+        let pick = if prefer_ext(&src.smtc, &src.ext, &scope, now) { &src.ext } else { &src.smtc };
+        let mut m = state.media.lock().unwrap();
+        m.sessions.clone_from(&src.smtc.sessions);
+        if !pick.active {
+            m.active = false;
+            return;
+        }
+        // Songs often arrive a moment before their cover; only then look for one online.
+        if !pick.cover.is_empty() || pick.title.is_empty() {
+            src.bare_since.0.clear();
+        } else if src.bare_since.0 != pick.track_key {
+            src.bare_since = (pick.track_key.clone(), now);
+        } else if now.saturating_sub(src.bare_since.1) > 4_000 && src.found_cover.0 != pick.track_key {
+            src.found_cover = (pick.track_key.clone(), String::new());
+            wanted_cover = Some((pick.track_key.clone(), pick.title.clone(), pick.artist.clone()));
+        }
+        let cover = match &src.found_cover {
+            (key, found) if pick.cover.is_empty() && *key == pick.track_key => found,
+            _ => &pick.cover,
+        };
+        let changed = !pick.track_key.is_empty() && pick.track_key != m.track_key;
+        if changed || *cover != m.cover {
+            m.cover_version += 1;
+            m.cover.clone_from(cover);
+        }
+        m.active = true;
+        m.title.clone_from(&pick.title);
+        m.artist.clone_from(&pick.artist);
+        m.album.clone_from(&pick.album);
+        m.source_app.clone_from(&pick.source_app);
+        m.status.clone_from(&pick.status);
+        m.track_key.clone_from(&pick.track_key);
+        m.position = pick.position;
+        m.duration = pick.duration;
+        m.updated_at_ms = pick.updated_at_ms;
+        changed
+    };
+    if track_changed {
+        state.nav_until_ms.store(0, Ordering::Relaxed);
+        ensure_overlay_lyrics(state);
+    }
+    if let Some((key, title, artist)) = wanted_cover {
+        let st = Arc::clone(state);
+        thread::spawn(move || {
+            if let Some(cover) = find_cover_online(&title, &artist) {
+                let mut src = st.sources.lock().unwrap();
+                if src.found_cover.0 == key {
+                    src.found_cover.1 = cover;
+                }
+            }
+        });
+    }
+}
+
+/// Downloads a cover as data URI. The address comes from a web page, so only plain public https
+/// hosts are accepted and redirects are not followed.
+fn fetch_cover(url: &str) -> Option<String> {
+    let host = host_only(url.strip_prefix("https://")?.split('/').next()?);
+    let tld = host.rsplit('.').next().unwrap_or("");
+    if !host.contains('.') || host.contains('@') || tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) || tld == "local" {
+        return None;
+    }
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let resp = AGENT
+        .get_or_init(|| ureq::AgentBuilder::new().redirects(0).build())
+        .get(url)
+        .timeout(Duration::from_secs(6))
+        .call()
+        .ok()?;
+    let mime = resp.content_type().to_string();
+    if resp.status() != 200 || !mime.starts_with("image/") || mime.contains("svg") {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    resp.into_reader().take(4_000_000).read_to_end(&mut bytes).ok()?;
+    Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+/// YouTube's usual thumbnail has black bars; the wide one does not, but not every video has it.
+fn fetch_song_art(url: &str) -> Option<String> {
+    let wide = url.split('?').next().filter(|u| u.contains("ytimg.com/") && u.ends_with("/hqdefault.jpg"));
+    wide.and_then(|u| fetch_cover(&u.replace("hqdefault", "hq720"))).or_else(|| fetch_cover(url))
+}
+
+/// Album cover from the iTunes catalogue, only if title and artist really match.
+fn find_cover_online(title: &str, artist: &str) -> Option<String> {
+    let meta = parse_track_metadata(title, artist, "");
+    if meta.clean_artist.is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://itunes.apple.com/search?media=music&entity=song&limit=8&term={}",
+        enc(&format!("{} {}", meta.clean_artist, meta.clean_title))
+    );
+    let res = http_get_json(&url, &[], 5000)?;
+    let art = res["results"].as_array()?.iter().find_map(|r| {
+        let same = token_similarity(r["trackName"].as_str()?, &meta.clean_title) >= 0.6
+            && token_similarity(r["artistName"].as_str()?, &meta.clean_artist) >= 0.5;
+        same.then(|| r["artworkUrl100"].as_str()).flatten()
+    })?;
+    fetch_cover(&art.replace("100x100", "600x600"))
+}
+
+/// The cover as the overlay draws it: 96x96 RGBA, cropped to a square.
+fn cover_rgba(data_uri: &str) -> Option<Vec<u8>> {
+    let bytes = decode_base64(data_uri.split_once(";base64,")?.1)?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let side = img.width().min(img.height());
+    let img = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
+    Some(img.resize_exact(96, 96, image::imageops::FilterType::CatmullRom).to_rgba8().into_raw())
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+struct ExtReport {
+    client: String,
+    tab: i64,
+    title: String,
+    artist: String,
+    album: String,
+    art: String,
+    playing: bool,
+    position: f64,
+    duration: f64,
+}
+
+/// Takes one report of the browser extension. An empty title means the tab stopped or was closed.
+fn accept_ext_report(src: &mut MediaSources, r: ExtReport, now: u64) {
+    let cut = |s: &str| clean_line(s).chars().take(300).collect::<String>();
+    let tab = (r.client.chars().take(16).collect::<String>(), r.tab);
+    let title = cut(&r.title);
+    if title.is_empty() {
+        if src.ext_tab == tab {
+            src.ext.active = false;
+        }
+        return;
+    }
+    // Several music tabs: stay with the current one until it stops and another one plays.
+    let takes_over = !ext_alive(&src.ext, now) || (r.playing && src.ext.status != "Playing");
+    if src.ext_tab != tab && !takes_over {
+        return;
+    }
+    let artist = cut(&r.artist);
+    let sane = |v: f64| if v.is_finite() { v.clamp(0.0, 360_000.0) } else { 0.0 };
+    let cover = if src.ext_art.0 == r.art { src.ext_art.1.clone() } else { String::new() };
+    src.ext_tab = tab;
+    src.ext = MediaState {
+        active: true,
+        track_key: format!("{title}|{artist}"),
+        title,
+        artist,
+        album: cut(&r.album),
+        source_app: "Browser".into(),
+        status: if r.playing { "Playing" } else { "Paused" }.into(),
+        position: sane(r.position),
+        duration: sane(r.duration),
+        cover,
+        updated_at_ms: now,
+        ..MediaState::default()
+    };
+}
+
+/// Sends a button press to whoever provides the current song.
+fn send_media_command(state: &AppState, cmd: &str) -> bool {
+    {
+        let scope = state.media_scope.lock().unwrap().clone();
+        let mut src = state.sources.lock().unwrap();
+        if prefer_ext(&src.smtc, &src.ext, &scope, now_ms()) {
+            let (client, tab) = src.ext_tab.clone();
+            if src.ext_cmds.len() < 20 {
+                src.ext_cmds.push((client, tab, cmd.to_string()));
+            }
+            state.ext_wake.notify_all();
+            return true;
+        }
+    }
+    send_smtc_command(state, cmd)
+}
+
 fn send_smtc_command(state: &AppState, cmd: &str) -> bool {
     let mut guard = state.smtc_stdin.lock().unwrap();
     if let Some(ref mut stdin) = *guard {
@@ -1750,29 +1999,29 @@ fn spawn_smtc_worker(state: Arc<AppState>) {
                 if let Some(json_str) = trimmed.strip_prefix("SMTC_JSON:") {
                     if let Ok(mut parsed) = serde_json::from_str::<MediaState>(json_str) {
                         parsed.updated_at_ms = now_ms();
-                        let mut m = state.media.lock().unwrap();
-                        let prev_track = m.track_key.clone();
-                        if parsed.active {
-                            if parsed.cover.is_empty() && parsed.track_key == m.track_key {
-                                parsed.cover = m.cover.clone();
+                        {
+                            let mut src = state.sources.lock().unwrap();
+                            if parsed.active {
+                                // The worker only sends the picture when it changes.
+                                if parsed.cover.is_empty() && parsed.has_cover && parsed.track_key == src.smtc.track_key {
+                                    parsed.cover = std::mem::take(&mut src.smtc.cover);
+                                }
+                                src.smtc = parsed;
+                            } else {
+                                // Keep the song and its picture: it may come right back.
+                                src.smtc.active = false;
+                                src.smtc.sessions = parsed.sessions;
                             }
-                            let track_changed = !parsed.track_key.is_empty() && parsed.track_key != prev_track;
-                            *m = parsed;
-                            drop(m);
-                            if track_changed {
-                                state.nav_until_ms.store(0, Ordering::Relaxed);
-                                ensure_overlay_lyrics(&state);
-                            }
-                        } else {
-                            m.sessions = parsed.sessions;
-                            m.active = false;
                         }
+                        publish_media(&state);
                     }
                 }
             }
         }
         let _ = child.wait();
         *state.smtc_stdin.lock().unwrap() = None;
+        state.sources.lock().unwrap().smtc.active = false;
+        publish_media(&state);
         thread::sleep(Duration::from_secs(2));
     });
 }
@@ -1974,7 +2223,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     let (raw_path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     let pathname = percent_decode_str(raw_path).decode_utf8_lossy().into_owned();
     let query = parse_query(query_str);
-    if !pathname.ends_with("/api/yt-ad") {
+    if !["/api/yt-ad", "/api/now-playing", "/api/ext-poll"].iter().any(|p| pathname.ends_with(p)) {
         state.last_request_ms.store(now_ms(), Ordering::Relaxed);
     }
 
@@ -2051,6 +2300,62 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         return;
     }
 
+    if pathname.ends_with("/api/now-playing") {
+        let report: ExtReport = serde_json::from_slice(&body_bytes).unwrap_or_default();
+        let art = report.art.clone();
+        let load = {
+            let mut src = state.sources.lock().unwrap();
+            accept_ext_report(&mut src, report, now_ms());
+            let new = src.ext.active && !art.is_empty() && src.ext_art.0 != art;
+            if new {
+                src.ext_art = (art.clone(), String::new());
+            }
+            new
+        };
+        publish_media(state);
+        send_http(&mut s, &cors, "200 OK", "application/json", br#"{"ok":true}"#);
+        if load {
+            let st = Arc::clone(state);
+            thread::spawn(move || {
+                let Some(cover) = fetch_song_art(&art) else { return };
+                {
+                    let mut src = st.sources.lock().unwrap();
+                    if src.ext_art.0 != art {
+                        return;
+                    }
+                    src.ext_art.1.clone_from(&cover);
+                    src.ext.cover = cover;
+                }
+                publish_media(&st);
+            });
+        }
+        return;
+    }
+
+    // Answers as soon as a button is pressed, or empty after a while. On its own thread, so a waiting
+    // browser never blocks the few request workers.
+    if pathname.ends_with("/api/ext-poll") {
+        let client = serde_json::from_slice::<ExtReport>(&body_bytes).unwrap_or_default().client;
+        let st = Arc::clone(state);
+        thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut src = st.sources.lock().unwrap();
+            let cmds: Vec<Value> = loop {
+                let (mine, rest) = std::mem::take(&mut src.ext_cmds).into_iter().partition::<Vec<_>, _>(|c| c.0 == client);
+                src.ext_cmds = rest;
+                let left = until.saturating_duration_since(Instant::now());
+                if !mine.is_empty() || left.is_zero() {
+                    break mine.into_iter().map(|(_, tab, cmd)| json!({ "tab": tab, "cmd": cmd })).collect();
+                }
+                src = st.ext_wake.wait_timeout(src, left).unwrap().0;
+            };
+            drop(src);
+            let body = serde_json::to_vec(&json!({ "cmds": cmds })).unwrap_or_default();
+            send_http(&mut s, &cors, "200 OK", "application/json", &body);
+        });
+        return;
+    }
+
     if pathname.ends_with("/api/yt-ad") {
         let active = query.get("active").map(|s| s == "1" || s == "true").unwrap_or(false);
         let skippable = query.get("skippable").map(|s| s == "1" || s == "true").unwrap_or(false);
@@ -2097,7 +2402,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                 // change would leave the overlay loading forever.
                 state.nav_until_ms.store(now_ms() + 1500, Ordering::Relaxed);
             }
-            ok = send_smtc_command(state, cmd);
+            ok = send_media_command(state, cmd);
         } else if cmd == "toggle_clickthrough" || cmd == "set_clickthrough" {
             let cfg = {
                 let mut ov = state.overlay.lock().unwrap();
@@ -2117,7 +2422,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                         m.position = sec;
                         m.updated_at_ms = now_ms();
                     }
-                    ok = send_smtc_command(state, &format!("seek:{}", sec));
+                    ok = send_media_command(state, &format!("seek:{}", sec));
                 }
             }
         }
@@ -2266,23 +2571,19 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     }
 
     if pathname.ends_with("/api/overlay-cover") {
-        let (has_cov, cov_ver) = {
+        let mut cache = state.cached_cover_rgba.lock().unwrap();
+        let (cover, version) = {
             let m = state.media.lock().unwrap();
-            (!m.cover.is_empty(), m.cover_version)
+            (if m.cover_version == cache.0 { String::new() } else { m.cover.clone() }, m.cover_version)
         };
-        if has_cov && cov_ver > 0 {
-            let cache = state.cached_cover_rgba.lock().unwrap();
-            if cache.0 == cov_ver && !cache.1.is_empty() {
-                send_http(&mut s, &cors, "200 OK", "application/octet-stream", &cache.1);
-                return;
-            }
-            drop(cache);
-            if let Ok(bytes) = fs::read(state.workspace.join(".overlay-cover.rgba")) {
-                *state.cached_cover_rgba.lock().unwrap() = (cov_ver, bytes.clone());
-                send_http(&mut s, &cors, "200 OK", "application/octet-stream", &bytes);
-                return;
-            }
+        if version != cache.0 {
+            *cache = (version, cover_rgba(&cover).unwrap_or_default());
         }
+        if !cache.1.is_empty() {
+            send_http(&mut s, &cors, "200 OK", "application/octet-stream", &cache.1);
+            return;
+        }
+        drop(cache);
         send_http(&mut s, &cors, "204 No Content", "application/octet-stream", b"");
         return;
     }
@@ -2436,6 +2737,8 @@ fn main() {
     let state = Arc::new(AppState {
         workspace,
         media: Mutex::new(MediaState::default()),
+        sources: Mutex::new(MediaSources::default()),
+        ext_wake: Condvar::new(),
         overlay: Mutex::new(initial_overlay),
         nav_until_ms: AtomicU64::new(0),
         server_lyrics: Mutex::new(ServerLyricsState::default()),
@@ -2519,6 +2822,55 @@ mod tests {
         assert_eq!(token_similarity("夜に駆ける", "夜に駆ける"), 1.0);
         assert_eq!(token_similarity("夜に駆ける", "群青"), 0.0);
         assert_eq!(normalize_text("Beyoncé - HALO!"), "beyoncé halo");
+    }
+
+    fn song(app: &str, status: &str, at: u64) -> MediaState {
+        MediaState { active: true, source_app: app.into(), status: status.into(), updated_at_ms: at, ..Default::default() }
+    }
+
+    #[test]
+    fn picks_the_right_source() {
+        let (none, now) = (MediaState::default(), 1_000_000);
+        let tab = song("Browser", "Playing", now - 1000);
+        assert!(prefer_ext(&none, &tab, "music", now), "browser without Windows media session");
+        assert!(prefer_ext(&song("MSEdge", "Playing", now), &tab, "music", now), "same tab seen twice");
+        assert!(!prefer_ext(&song("Spotify.exe", "Playing", now), &tab, "music", now), "music app wins");
+        assert!(prefer_ext(&song("Spotify.exe", "Paused", now), &tab, "music", now));
+        assert!(!prefer_ext(&none, &tab, "Spotify.exe", now), "locked to another app");
+        assert!(!prefer_ext(&none, &song("Browser", "Playing", now - 9000), "music", now), "tab is gone");
+        assert!(prefer_ext(&none, &song("Browser", "Paused", now - 60_000), "music", now), "paused background tab");
+    }
+
+    #[test]
+    fn extension_tabs_take_turns() {
+        let mut src = MediaSources::default();
+        let rep = |tab, title: &str, playing| ExtReport { client: "a".into(), tab, title: title.into(), playing, duration: f64::NAN, ..Default::default() };
+        accept_ext_report(&mut src, rep(1, "One\n", true), 1000);
+        assert_eq!((src.ext.title.as_str(), src.ext.track_key.as_str(), src.ext.duration), ("One", "One|", 0.0));
+        accept_ext_report(&mut src, rep(2, "Two", true), 1500);
+        assert_eq!(src.ext.title, "One", "first tab keeps playing");
+        accept_ext_report(&mut src, rep(1, "One", false), 2000);
+        accept_ext_report(&mut src, rep(2, "Two", true), 2500);
+        assert_eq!(src.ext.title, "Two");
+        accept_ext_report(&mut src, rep(1, "", false), 2600);
+        assert!(src.ext.active, "closing another tab changes nothing");
+        accept_ext_report(&mut src, rep(2, "", false), 2700);
+        assert!(!src.ext.active);
+    }
+
+    #[test]
+    fn covers_decode_and_stay_public() {
+        for n in 0..5usize {
+            let data: Vec<u8> = (0..n as u8).map(|i| i * 77 + 3).collect();
+            assert_eq!(decode_base64(&encode_base64(&data)).unwrap(), data);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(160, 90, image::Rgb([200, 40, 10])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let px = cover_rgba(&format!("data:image/png;base64,{}", encode_base64(png.get_ref()))).unwrap();
+        assert_eq!((px.len(), &px[..4]), (96 * 96 * 4, &[200u8, 40, 10, 255][..]));
+        for bad in ["http://i.ytimg.com/a.jpg", "https://127.0.0.1/a", "https://localhost/a", "https://[::1]/a", "https://x@10.0.0.1/a", "https://nas.local/a"] {
+            assert!(fetch_cover(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

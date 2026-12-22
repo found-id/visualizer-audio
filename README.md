@@ -69,3 +69,15 @@ Jalankan **`Cobra Audio.exe`** (atau `node server.js` lalu buka `http://127.0.0.
 <p align="center">
   Dibuat oleh <b><a href="https://github.com/found-id">Found ID</a></b> &amp; Tim <b>Cobra Audio</b>
 </p>
+
+## Ekstensi browser (untuk Hydrogen dan browser yang tidak melapor ke Windows)
+
+Biasanya Cobra membaca lagu dari Windows. Hydrogen (sejak Round 54) sengaja tidak melapor ke Windows supaya earbuds
+tidak mem-pause musik, jadi judul, cover, dan lirik kosong tanpa ekstensi ini.
+
+1. Di Hydrogen, buka halaman ekstensi dan nyalakan mode developer.
+2. Pilih **Load unpacked**, lalu pilih folder `browser-extension` di proyek ini.
+3. Refresh tab musik yang sudah terbuka.
+
+Pasang di setiap profil browser yang dipakai untuk musik. Didukung: YouTube, YouTube Music, Spotify Web, SoundCloud,
+Apple Music, TIDAL, Deezer, Amazon Music, Bandcamp, JOOX. Data hanya dikirim ke Cobra di komputer ini (`127.0.0.1:19847`).
