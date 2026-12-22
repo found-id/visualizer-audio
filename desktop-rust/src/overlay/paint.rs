@@ -199,6 +199,8 @@ pub fn sweep(galley: &Arc<Galley>, t: f32, dim: Color32, lit: Color32) -> Arc<Ga
 pub struct Backplate {
     pub tex: TextureHandle,
     pub area: Rect,
+    /// 0..1, fades the first picture in instead of popping.
+    pub fade: f32,
 }
 
 impl Backplate {
@@ -229,7 +231,7 @@ pub fn glass_rect(p: &Painter, rect: Rect, radius: f32, g: &Glass) {
         p.add(sh);
     }
     if let Some(b) = g.back {
-        let mut s = RectShape::filled(rect, rounding, rgba([255; 3], g.alpha));
+        let mut s = RectShape::filled(rect, rounding, rgba([255; 3], g.alpha * b.fade));
         s.fill_texture_id = b.tex.id();
         s.uv = Rect::from_min_max(b.uv(rect.min), b.uv(rect.max));
         p.add(s);
@@ -255,8 +257,8 @@ pub fn glass_rect(p: &Painter, rect: Rect, radius: f32, g: &Glass) {
 
 /// Borderless mist: opacity falls off smoothly towards the rounded edge.
 pub fn feather_rect(p: &Painter, rect: Rect, g: &Glass) {
-    const NX: u32 = 28;
-    const NY: u32 = 12;
+    const NX: u32 = 48;
+    const NY: u32 = 24;
     let r = (rect.height() * 0.5).min(rect.width() * 0.5).max(1.0);
     let layer = |tex: TextureId, col: Color32, uv: &dyn Fn(Pos2) -> Pos2| {
         let mut m = Mesh::with_texture(tex);
@@ -265,7 +267,7 @@ pub fn feather_rect(p: &Painter, rect: Rect, g: &Glass) {
                 let pos = rect.min + rect.size() * Vec2::new(x as f32 / NX as f32, y as f32 / NY as f32);
                 let dx = (rect.min.x + r - pos.x).max(pos.x - rect.max.x + r).max(0.0);
                 let dy = (pos.y - rect.center().y).abs();
-                let fall = 1.0 - smoothstep(((dx * dx + dy * dy).sqrt() / r - 0.25) / 0.75);
+                let fall = 1.0 - smoothstep(((dx * dx + dy * dy).sqrt() / r - 0.42) / 0.58);
                 m.vertices.push(Vertex { pos, uv: uv(pos), color: col.gamma_multiply(fall) });
             }
         }
@@ -279,7 +281,7 @@ pub fn feather_rect(p: &Painter, rect: Rect, g: &Glass) {
         p.add(Shape::mesh(m));
     };
     if let Some(b) = g.back {
-        layer(b.tex.id(), rgba([255; 3], g.alpha), &|q| b.uv(q));
+        layer(b.tex.id(), rgba([255; 3], g.alpha * b.fade), &|q| b.uv(q));
     }
     layer(TextureId::default(), rgba(g.tint, g.tint_a * g.alpha), &|_| egui::epaint::WHITE_UV);
 }

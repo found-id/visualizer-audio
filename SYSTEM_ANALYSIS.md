@@ -46,6 +46,8 @@ Dokumen ini merangkum arsitektur teknis, alur data real-time, serta optimasi per
 - **Thread terpisah**: `ui`, `feed`, `spectrum`, `input` (hotkey, tembus klik, drag; 14 ms), dan `blur`. Jangan memindahkan hotkey atau screen capture ke thread lain yang bisa menunggu jaringan.
 - **Gaya window** diatur di `overlay/win.rs`, bukan lewat winit: `WS_EX_NOACTIVATE` membuat overlay tidak pernah mencuri fokus game.
 - **Warna semi-transparan** selalu lewat `paint::rgba`. `Color32::from_rgba_unmultiplied` membuat alpha kecil terlalu terang.
+- **Blur** (`overlay/blur.rs`) menempel ke koordinat layar, bukan window, dan dihitung dengan presisi 14-bit. Ukur biayanya dengan `cargo test --release --bin lyrics-overlay -- --ignored --nocapture blur_cost`.
+- **Batas FPS**: egui mengurangi satu frame (1/60 dtk) dari `request_repaint_after`. Tanpa koreksi di akhir `update()`, batas FPS tidak berlaku.
 - **Config**: backend pemiliknya (`.overlay-config.json`). Studio memuatnya sekali lalu hanya mengirim perubahan pengguna. Setting baru ditambahkan di `OVERLAY_FIELDS` (`app.js`), `OverlayConfig` + feed (`cobra-backend.rs`), dan `parse_feed` (`overlay/net.rs`).
 - **Posisi drag** disimpan di `.overlay-pos` dan kembali ke awal saat posisi diganti atau di-reset.
 - **Terjemahan / romanisasi**: hanya untuk lirik non-Latin dan hanya saat dinyalakan. Teks lirik dikirim ke Google Translate.

@@ -70,6 +70,8 @@ struct Shared {
     hidden: AtomicBool,
     hover_bar: AtomicBool,
     move_mode: AtomicBool,
+    /// The next frame is already scheduled; nobody else needs to ask for one.
+    animating: AtomicBool,
 }
 
 type Poke = mpsc::Sender<()>;
@@ -275,6 +277,7 @@ fn input_thread(sh: Arc<Shared>, ctx: egui::Context, poke: Poke) {
                     ny = ny.clamp(m.top - wr.h() / 2, m.bottom - wr.h() / 2);
                 }
                 win::move_to(hwnd, nx, ny);
+                ctx.request_repaint();
             }
             lmb_was = lmb;
             continue;
@@ -350,6 +353,7 @@ struct App {
     poke: Poke,
     backdrop: blur::Backdrop,
     plate: Option<paint::Backplate>,
+    plate_area: RectI,
     scripts: Scripts,
 
     last_frame: Instant,
@@ -394,13 +398,18 @@ impl App {
     fn new(cc: &eframe::CreationContext, sh: Arc<Shared>, poke: Poke) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         paint::install_fonts(&cc.egui_ctx, Scripts::default());
-        let ctx = cc.egui_ctx.clone();
+        let (ctx, sh2) = (cc.egui_ctx.clone(), Arc::clone(&sh));
         let now = Instant::now();
         Self {
             sh,
             poke,
-            backdrop: blur::Backdrop::spawn(move || ctx.request_repaint()),
+            backdrop: blur::Backdrop::spawn(move || {
+                if !sh2.animating.load(Relaxed) {
+                    ctx.request_repaint();
+                }
+            }),
             plate: None,
+            plate_area: RectI::default(),
             scripts: Scripts::default(),
             last_frame: now,
             vis: 0.0,
@@ -630,7 +639,7 @@ impl App {
         } else {
             area.top() + if pn { h_prev + gap } else { 0.0 }
         };
-        let side = if pn { 0.5 } else { 0.0 };
+        let side = if pn { 0.6 } else { 0.0 };
         let target = |i: usize| -> Pose {
             if i == idx {
                 Pose { y: top + h_main * 0.5, scale: 1.0, alpha: 1.0 }
@@ -822,11 +831,18 @@ impl App {
             return;
         }
         let feather = cfg.lyrics_bg_mode == BgMode::Feather;
-        let pad = if feather { Vec2::new(84.0, 44.0) } else { Vec2::new(40.0, 22.0) };
+        let pad = if feather { Vec2::new(96.0, 64.0) } else { Vec2::new(40.0, 22.0) };
         let Some(want) = draw.iter().filter(|(_, q)| q.alpha > 0.3).map(|(i, q)| line_rect(*i, q, pad)).reduce(|a, b| a.union(b)) else {
             self.bg_rect = None;
             return;
         };
+        // Leave a gap to the player bar instead of touching or covering it.
+        let mut want = want;
+        if cfg.pos == "bottom" {
+            want.max.y = want.max.y.min(area.bottom() + if feather { 20.0 } else { 11.0 });
+        } else {
+            want.min.y = want.min.y.max(area.top() - if feather { 20.0 } else { 11.0 });
+        }
         // Follow the text with a soft delay instead of snapping to every new line width.
         let k = 1.0 - (-dt * 11.0).exp();
         let r = self.bg_rect.map_or(want, |c| Rect::from_min_max(c.min + (want.min - c.min) * k, c.max + (want.max - c.max) * k));
@@ -1073,22 +1089,25 @@ impl eframe::App for App {
 
         self.place(ctx, cfg);
         let ppp = ctx.pixels_per_point();
+        let wr = win::window_rect(hwnd).unwrap_or_default();
         if let Some(o) = self.backdrop.take() {
             let img = ColorImage::from_rgba_unmultiplied([o.w, o.h], &o.rgba);
-            let area = Rect::from_min_max(
-                Pos2::new(o.area.left as f32, o.area.top as f32) / ppp,
-                Pos2::new(o.area.right as f32, o.area.bottom as f32) / ppp,
-            );
+            self.plate_area = o.area;
             match &mut self.plate {
-                Some(b) => {
-                    b.tex.set(img, TextureOptions::LINEAR);
-                    b.area = area;
-                }
+                Some(b) => b.tex.set(img, TextureOptions::LINEAR),
                 None => {
                     let tex = ctx.load_texture("backdrop", img, TextureOptions::LINEAR);
-                    self.plate = Some(paint::Backplate { tex, area });
+                    self.plate = Some(paint::Backplate { tex, area: Rect::NOTHING, fade: 0.0 });
                 }
             }
+        }
+        if let Some(b) = &mut self.plate {
+            let a = self.plate_area;
+            b.area = Rect::from_min_max(
+                Pos2::new((a.left - wr.left) as f32, (a.top - wr.top) as f32) / ppp,
+                Pos2::new((a.right - wr.left) as f32, (a.bottom - wr.top) as f32) / ppp,
+            );
+            busy |= approach(&mut b.fade, 1.0, dt / 0.2);
         }
 
         let mut next: Option<f64> = None;
@@ -1170,6 +1189,18 @@ impl eframe::App for App {
                 }
             }
 
+            if cfg.lyrics_bg && cfg.show_controls {
+                let room = match cfg.lyrics_bg_mode {
+                    BgMode::Feather => 14.0,
+                    BgMode::Capsule => 4.0,
+                    BgMode::Box => 8.0,
+                };
+                if bottom {
+                    area.max.y -= room;
+                } else {
+                    area.min.y += room;
+                }
+            }
             let t = self.clock(now) + f.offset;
             match self.draw_lyrics(&p, cfg, now, area, t, op, dt) {
                 Some(w) if w <= 0.0 => busy = true,
@@ -1213,13 +1244,15 @@ impl eframe::App for App {
             *sh.hit.lock().unwrap() = hit;
 
             let req = blur_area.filter(|_| hwnd != 0).map(|r| {
-                // Snap outwards to a coarse grid so small motions reuse the same capture area.
-                let b = px(r.intersect(rect));
+                // The lyrics background changes shape all the time. Capturing the whole window then
+                // means there is always a finished picture behind it, whatever it grows into.
+                let b = px(if self.bg_rect.is_some() { rect } else { r.intersect(rect) });
                 blur::Request {
                     hwnd,
-                    area: RectI { left: b.left & !31, top: b.top & !31, right: (b.right + 31) & !31, bottom: (b.bottom + 31) & !31 },
+                    area: RectI { left: wr.left + b.left, top: wr.top + b.top, right: wr.left + b.right, bottom: wr.top + b.bottom },
                     radius_px: cfg.blur_radius * ppp,
                     glass: cfg.glass,
+                    light_text: cfg.text_color.iter().map(|c| *c as u32).sum::<u32>() > 330,
                 }
             });
             if req.is_none() {
@@ -1230,14 +1263,17 @@ impl eframe::App for App {
 
         // Capped frame rate: the GPU belongs to the game.
         let frame = 1.0 / cfg.max_fps as f64;
-        if busy {
-            ctx.request_repaint_after(Duration::from_secs_f64(frame));
-        } else {
-            // The progress line advances slowly on its own.
-            let slow = (f.playing && cfg.show_progress && cfg.show_controls && self.bar_vis > 0.0).then_some(0.5);
-            if let Some(w) = [next, slow].into_iter().flatten().reduce(f64::min) {
-                ctx.request_repaint_after(Duration::from_secs_f64(w.clamp(frame, 5.0)));
-            }
+        // The progress line advances slowly on its own.
+        let slow = (f.playing && cfg.show_progress && cfg.show_controls && self.bar_vis > 0.0).then_some(0.5);
+        let wait = if busy { Some(frame) } else { [next, slow].into_iter().flatten().reduce(f64::min).map(|w| w.clamp(frame, 5.0)) };
+        sh.animating.store(busy, Relaxed);
+        if let Some(w) = wait {
+            // Count from the start of this frame, a little early so vsync does not skip a beat.
+            let delay = (w - now.elapsed().as_secs_f64() - 0.002).max(0.0);
+            // egui wakes up one predicted frame ahead of the requested time, which silently
+            // disabled the limit. Add it back.
+            let early = ctx.input(|i| i.predicted_dt) as f64;
+            ctx.request_repaint_after(Duration::from_secs_f64(delay + early));
         }
     }
 }
