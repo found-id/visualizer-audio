@@ -44,8 +44,8 @@ const TITLE: &str = "Cobra Audio Overlay";
 const POS_FILE: &str = ".overlay-pos";
 /// Size of the previous/next line relative to the current one.
 const SUB: f32 = 0.64;
-/// Lines start moving slightly early so they have arrived when the vocal starts.
-const LEAD: f64 = 0.12;
+/// Words light up this early: the eye needs a moment, and so does the screen.
+const WORD_LEAD: f64 = 0.05;
 const BAR_H: f32 = 54.0;
 
 /// Window areas (physical px) the input thread needs for hit testing.
@@ -383,6 +383,8 @@ struct App {
 
     lines: Arc<Vec<Line>>,
     lines_key: (u64, u8),
+    /// Lyrics whose letters were already checked for missing fonts.
+    scanned: (u64, u8),
     missing_at: Instant,
     state: (usize, Option<usize>),
     state_at: Instant,
@@ -437,6 +439,7 @@ impl App {
             levels: [0.0; 12],
             lines: Arc::default(),
             lines_key: (u64::MAX, 0),
+            scanned: (u64::MAX, u8::MAX),
             missing_at: now,
             state: (0, None),
             state_at: now,
@@ -542,14 +545,14 @@ impl App {
                 .split(' ')
                 .map(|w| Token { text: w.into(), start: f64::MIN, end: f64::MIN, glue: false })
                 .collect();
-            Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens, sub: String::new() }])
+            Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, show: f64::MIN, tokens, sub: String::new() }])
         };
         let old = std::mem::replace(&mut self.lines_key, key);
         let old_lines = std::mem::take(&mut self.lines);
         self.lines = match kind {
             0 => real,
             1 => note("Menunggu musik"),
-            2 => Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens: Vec::new(), sub: String::new() }]),
+            2 => Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, show: f64::MIN, tokens: Vec::new(), sub: String::new() }]),
             3 => note("Lirik tersinkron tidak tersedia"),
             _ => Arc::default(),
         };
@@ -614,7 +617,12 @@ impl App {
             return None;
         }
         let real = self.lines_key.1 == 0;
-        let idx = lyrics::line_at(&lines, t + LEAD);
+        let lead = match cfg.anim {
+            Anim::None => 0.04,
+            Anim::Cobra | Anim::Soft => 0.14,
+            Anim::Dynamic | Anim::Apple => lyrics::LEAD,
+        };
+        let idx = lyrics::line_at(&lines, t, lead);
         let state = (idx, lyrics::duet_at(&lines, idx, t));
         if state != self.state {
             self.from = std::mem::take(&mut self.poses);
@@ -671,10 +679,10 @@ impl App {
             };
             let (pose, dur) = match cfg.anim {
                 Anim::None => (to, 0.0),
-                Anim::Dynamic => (glide(0.0, 0.48, ease_in_out), 0.48),
+                Anim::Dynamic => (glide(0.0, 0.42, ease_in_out), 0.42),
                 Anim::Apple => {
                     let d = 0.05 * (i + 1).saturating_sub(idx) as f32;
-                    (glide(d, 0.72, ease_out), 0.72 + d)
+                    (glide(d, 0.6, ease_out), 0.6 + d)
                 }
                 Anim::Cobra | Anim::Soft => {
                     let e = ease_out(age / 0.5);
@@ -723,8 +731,8 @@ impl App {
             return None;
         }
         // Sleep until the next word or line begins.
-        let next_line = lines.get(idx + 1).map(|l| l.start - LEAD);
-        let next_word = lines[idx].tokens.iter().map(|k| k.start).find(|k| *k > t);
+        let next_line = lines.get(idx + 1).map(|l| l.shows_at(lead));
+        let next_word = lines[idx].tokens.iter().map(|k| k.start - WORD_LEAD).find(|k| *k > t);
         [next_line, next_word].into_iter().flatten().filter(|n| *n > t).map(|n| n - t).reduce(f64::min)
     }
 
@@ -739,8 +747,9 @@ impl App {
         let sung_rgb = if cfg.karaoke { mix(cfg.text_color, cfg.active_color, focus) } else { cfg.text_color };
         for (i, galley, off) in &laid.items {
             let tok = &line.tokens[*i];
-            let since = (t - tok.start) as f32;
-            let len = ((tok.end - tok.start) as f32).max(0.05);
+            let since = (t + WORD_LEAD - tok.start) as f32;
+            // Full a little before the word ends; otherwise long words always look late.
+            let len = ((tok.end - tok.start) as f32 * 0.8).max(0.05);
             let prog = if cfg.anim == Anim::None { (since >= 0.0) as u8 as f32 } else { (since / len).clamp(0.0, 1.0) };
 
             // Lift is a pure function of song time: pausing or seeking can never leave a word stuck.
@@ -1079,10 +1088,11 @@ impl eframe::App for App {
                 self.optimistic = None;
             }
         }
-        if new_track || self.lines_key.1 == 0 {
+        // Only when the text changed, not on every frame: a song has hundreds of words.
+        if new_track || self.scanned != self.lines_key {
+            self.scanned = self.lines_key;
             let mut need = self.scripts;
             need.scan(&self.track);
-            // Cheap: stops mattering once the fonts are in.
             self.lines.iter().flat_map(|l| &l.tokens).for_each(|t| need.scan(&t.text));
             self.lines.iter().for_each(|l| need.scan(&l.sub));
             if need != self.scripts {

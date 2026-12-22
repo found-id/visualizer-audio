@@ -358,6 +358,9 @@
   let cachedLyricItems = [];
   let cachedCinemaWords = [];
   let cachedPanelWords = [];
+  let lyricsDuration = 0; // song length the current lyrics were searched with
+  let lyricsPickedByHand = false;
+  let userScrollAt = -1e9;
   let gameOverlayRunning = false;
   let visualizerEnabled = true;
   let visPausedByOverlay = false;
@@ -1021,10 +1024,20 @@
       const sp = document.createElement('span');
       sp.className = 'lyric-word';
       sp.textContent = w;
+      // A real space, so the line wraps exactly like its plain text.
+      if (spans.length > 0) container.append(' ');
       container.appendChild(sp);
       spans.push(sp);
     });
     return spans;
+  }
+
+  // What a line shows. Every line is one plain text node; only the line being sung is split into words,
+  // so a long song does not keep hundreds of elements alive.
+  function lineText(line) {
+    if (lyricTransMode === 'replace' && line.translated) return line.translated;
+    if (Array.isArray(line.words) && line.words.length > 0) return line.words.map((w) => w.text).join(' ');
+    return line.text || '♪';
   }
 
   function renderLyricsList() {
@@ -1044,20 +1057,18 @@
     const frag = document.createDocumentFragment();
     parsedLyrics.forEach((line, idx) => {
       const div = document.createElement('div');
-      div.className = 'lyric-item dof-far';
+      div.className = 'lyric-item';
       div.dataset.idx = idx;
-      buildWordSpans(div, line);
+      const textEl = document.createElement('div');
+      textEl.className = 'lyric-text';
+      textEl.textContent = lineText(line);
+      div.appendChild(textEl);
       const subTxt = getLineSubText(line);
       if (subTxt) {
         const subEl = document.createElement('div');
         subEl.className = 'lyric-subline';
         subEl.textContent = subTxt;
         div.appendChild(subEl);
-      }
-      if (isSyncedLyrics) {
-        div.addEventListener('click', () => {
-          sendMediaControl('seek', Math.max(0, line.time - lyricOffsetSec));
-        });
       }
       frag.appendChild(div);
       cachedLyricItems.push(div);
@@ -1067,14 +1078,22 @@
 
   function scrollActiveLyricIntoCenter(instant = false) {
     if (activeLyricIdx < 0 || lyricsPanel.classList.contains('hidden')) return;
+    // Leave someone who is reading ahead alone for a moment.
+    if (!instant && performance.now() - userScrollAt < 3500) return;
     const activeEl = cachedLyricItems[activeLyricIdx];
     if (!activeEl) return;
-    const targetTop =
-      activeEl.offsetTop - lyricsScrollBody.clientHeight / 2 + activeEl.clientHeight / 2;
-    lyricsScrollBody.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: instant ? 'auto' : 'smooth',
-    });
+    const body = lyricsScrollBody;
+    const target = () => Math.max(0, activeEl.offsetTop - body.clientHeight / 2 + activeEl.clientHeight / 2);
+    const top = target();
+    // Lines outside the view have an estimated height until they are drawn, so gliding over many of
+    // them would end in the wrong place: jump instead, then correct once they are real.
+    const far = Math.abs(top - body.scrollTop) > body.clientHeight * 1.5;
+    body.scrollTo({ top, behavior: instant || far ? 'instant' : 'smooth' });
+    if (instant || far) {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (cachedLyricItems[activeLyricIdx] === activeEl) body.scrollTo({ top: target(), behavior: 'instant' });
+      }));
+    }
   }
 
   function applyLyricsCandidate(candidate) {
@@ -1100,6 +1119,7 @@
     updateLiveTimelineAndLyrics();
     scrollActiveLyricIntoCenter(true);
     maybeTranslateLyrics();
+    sendLyricsToOverlay(); // one choice for both, or they drift seconds apart
   }
 
   function populateCandidateSelector(candidates) {
@@ -1124,6 +1144,8 @@
 
   async function fetchLyricsForTrack(title, artist, duration, forceFresh = false, album = '') {
     const reqId = ++lyricsReqSeq;
+    lyricsDuration = duration || 0;
+    lyricsPickedByHand = forceFresh;
     isLyricsFetching = true;
     lyricsStatusBadge.textContent = 'Mencari Better Lyrics...';
     lyricsQueryInput.value = title;
@@ -1148,7 +1170,6 @@
       const list = Array.isArray(data.candidates) && data.candidates.length > 0 ? data.candidates : [data];
       populateCandidateSelector(list);
       applyLyricsCandidate(list[0]);
-      if (forceFresh) sendLyricsToOverlay();
     } catch (_) {
       if (reqId === lyricsReqSeq) {
         isLyricsFetching = false;
@@ -1417,7 +1438,7 @@
             return;
           }
           updateLiveTimelineAndLyrics();
-        }, 120);
+        }, 40); // cheap while nothing changes, and lyrics stay on the beat
       }
     } else {
       if (liteTickerId) {
@@ -1485,13 +1506,21 @@
   }
 
   let isPollingMedia = false;
+  // Writing the same text again still costs a layout.
+  function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text;
+  }
+
   async function pollMediaSession() {
     if (appHibernated || isPollingMedia) return;
     isPollingMedia = true;
     try {
+      const askedAt = performance.now();
       const res = await fetch(`${BRIDGE_MEDIA_URL}/api/media`, { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
+      // The position was read about half a round trip ago.
+      if (data.status === 'Playing') data.position += Math.min(0.25, (performance.now() - askedAt) / 2000);
       if (!overlayConfigLoaded) loadOverlayConfig();
       // The overlay can also be closed or made click-through from its own window / hotkey.
       if (typeof data.overlayRunning === 'boolean' && data.overlayRunning !== gameOverlayRunning) {
@@ -1526,26 +1555,28 @@
           : mediaAnchorPos;
       const drift = Math.abs((data.position || 0) - predictedPos);
 
-      // Re-anchor smoothly only on track/status change, seek, or >280ms drift to prevent 200ms jitter
       if (trackChanged || statusChanged || data.status !== 'Playing' || drift > 0.28 || isSeeking) {
         mediaAnchorPos = data.position || 0;
-        mediaAnchorPerfMs = perfNow;
+      } else {
+        // Same clock as the overlay: glide towards the player instead of keeping an error of up to 280 ms.
+        mediaAnchorPos = predictedPos + ((data.position || 0) - predictedPos) * 0.15;
       }
+      mediaAnchorPerfMs = perfNow;
 
       currentMedia = {
         ...data,
         updatedAt: Date.now(),
       };
 
-      playerTitle.textContent = data.title || 'Unknown Title';
-      playerArtist.textContent = data.artist || data.sourceApp || 'Media';
+      setText(playerTitle, data.title || 'Unknown Title');
+      setText(playerArtist, data.artist || data.sourceApp || 'Media');
       setPlayPauseIcon(data.status === 'Playing');
 
       if (!isSeeking && data.duration > 0) {
         seekSlider.max = data.duration;
         seekSlider.value = Math.min(data.duration, data.position);
-        timeCurrEl.textContent = formatTime(data.position);
-        timeTotalEl.textContent = formatTime(data.duration);
+        setText(timeCurrEl, formatTime(data.position));
+        setText(timeTotalEl, formatTime(data.duration));
       }
 
       if (trackChanged && data.title) {
@@ -1555,6 +1586,10 @@
         activeLyricIdx = -1;
         activeWordIdx = -1;
         renderLyricsList();
+        fetchLyricsForTrack(data.title, data.artist, data.duration, false, data.album);
+      } else if (!isLyricsFetching && !lyricsPickedByHand && data.duration > 0 && Math.abs(data.duration - lyricsDuration) >= 3) {
+        // Players often report the length after the title, and lyrics picked without it can belong to
+        // another version of the song.
         fetchLyricsForTrack(data.title, data.artist, data.duration, false, data.album);
       }
 
@@ -1571,6 +1606,112 @@
     } catch (_) {}
     finally {
       isPollingMedia = false;
+    }
+  }
+
+  // Playback moves forward: look around the current line first, search only after a jump.
+  function lineIndexAt(t) {
+    const L = parsedLyrics;
+    const at = (i) => (i < 0 || L[i].time <= t) && (i + 1 >= L.length || L[i + 1].time > t);
+    if (activeLyricIdx < L.length) {
+      if (at(activeLyricIdx)) return activeLyricIdx;
+      if (activeLyricIdx + 1 < L.length && at(activeLyricIdx + 1)) return activeLyricIdx + 1;
+    }
+    let lo = 0;
+    let hi = L.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (L[mid].time <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  }
+
+  const NEAR_CLASS = ['active', 'dof-1', 'dof-2'];
+  function styleAround(idx, on) {
+    for (let d = -2; d <= 2; d++) {
+      const el = cachedLyricItems[idx + d];
+      if (el) el.classList.toggle(NEAR_CLASS[Math.abs(d)], on);
+    }
+  }
+
+  let lineEnterFlip = false;
+  function showLyricLine(idx) {
+    const old = activeLyricIdx;
+    activeLyricIdx = idx;
+    activeWordIdx = -1;
+    const line = idx >= 0 ? parsedLyrics[idx] : null;
+    setText(lyricPrevEl, idx > 0 ? lineText(parsedLyrics[idx - 1]) : '');
+    setText(lyricNextEl, idx + 1 < parsedLyrics.length ? lineText(parsedLyrics[idx + 1]) : '');
+
+    cachedCinemaWords = buildWordSpans(lyricCurrEl, line || '♪');
+    // Two names for the same animation restart it without forcing a layout.
+    lineEnterFlip = !lineEnterFlip;
+    lyricCurrEl.classList.toggle('line-enter', lineEnterFlip);
+    lyricCurrEl.classList.toggle('line-enter-2', !lineEnterFlip);
+    if (lyricSublineCinema) {
+      const subTxt = line ? getLineSubText(line) : '';
+      setText(lyricSublineCinema, subTxt);
+      lyricSublineCinema.classList.toggle('hidden', !subTxt);
+    }
+
+    // Only the few lines around the old and the new one change.
+    if (old >= 0 && cachedLyricItems[old]) {
+      styleAround(old, false);
+      cachedLyricItems[old].firstChild.textContent = lineText(parsedLyrics[old]);
+    }
+    cachedPanelWords = [];
+    if (line && cachedLyricItems[idx]) {
+      styleAround(idx, true);
+      cachedPanelWords = buildWordSpans(cachedLyricItems[idx].firstChild, line);
+    }
+    scrollActiveLyricIntoCenter(false);
+  }
+
+  // Start of every word. Lines without word timing get a natural singing pace, the same as in the overlay.
+  function wordStarts(line, count) {
+    if (line.starts && line.starts.length === count) return line.starts;
+    if (Array.isArray(line.words) && line.words.length > 0 && !(lyricTransMode === 'replace' && line.translated)) {
+      return (line.starts = line.words.map((w) => w.start));
+    }
+    const words = lineText(line).split(/\s+/).filter(Boolean);
+    const next = parsedLyrics[activeLyricIdx + 1];
+    const gap = Math.max(0.8, (next ? next.time : line.time + 4) - line.time);
+    const chars = lineText(line).length;
+    const dur = Math.max(0.6, Math.min(gap - 0.08, Math.max(1, words.length * 0.34 + chars * 0.032)));
+    const total = words.reduce((n, w) => n + w.length + 1.5, 0);
+    let acc = 0;
+    return (line.starts = words.map((w) => {
+      const at = line.time + (dur * acc) / total;
+      acc += w.length + 1.5;
+      return at;
+    }));
+  }
+
+  function lightWords(line, t) {
+    const lists = [cachedCinemaWords, cachedPanelWords];
+    if (!lyricWordAnimToggle.checked) {
+      if (activeWordIdx === -2) return;
+      activeWordIdx = -2;
+      for (const list of lists) {
+        for (const sp of list) {
+          sp.classList.add('spoken');
+          sp.classList.remove('word-active');
+        }
+      }
+      return;
+    }
+    const starts = wordStarts(line, cachedCinemaWords.length);
+    let now = Math.max(0, activeWordIdx);
+    if (now >= starts.length || starts[now] > t) now = 0;
+    while (now + 1 < starts.length && starts[now + 1] <= t) now++;
+    if (now === activeWordIdx) return;
+    activeWordIdx = now;
+    for (const list of lists) {
+      for (let i = 0; i < list.length; i++) {
+        list[i].classList.toggle('spoken', i < now);
+        list[i].classList.toggle('word-active', i === now);
+      }
     }
   }
 
@@ -1592,121 +1733,10 @@
 
     if (isSyncedLyrics && parsedLyrics.length > 0) {
       const t = livePos + lyricOffsetSec;
-      let idx = -1;
-      for (let i = 0; i < parsedLyrics.length; i++) {
-        if (parsedLyrics[i].time <= t) idx = i;
-        else break;
-      }
-
-      if (idx !== activeLyricIdx) {
-        activeLyricIdx = idx;
-        activeWordIdx = -1;
-        lyricPrevEl.textContent = idx > 0 ? parsedLyrics[idx - 1].text : '';
-        lyricNextEl.textContent = idx + 1 < parsedLyrics.length ? parsedLyrics[idx + 1].text : '';
-
-        lyricCurrEl.classList.remove('line-enter');
-        void lyricCurrEl.offsetWidth;
-        cachedCinemaWords = buildWordSpans(lyricCurrEl, idx >= 0 ? parsedLyrics[idx] : '♪');
-        lyricCurrEl.classList.add('line-enter');
-        if (lyricSublineCinema) {
-          const subTxt = idx >= 0 ? getLineSubText(parsedLyrics[idx]) : '';
-          lyricSublineCinema.textContent = subTxt;
-          lyricSublineCinema.classList.toggle('hidden', !subTxt);
-        }
-
-        for (let i = 0; i < cachedLyricItems.length; i++) {
-          const el = cachedLyricItems[i];
-          el.classList.remove('active', 'dof-1', 'dof-2', 'dof-far');
-          const dist = idx < 0 ? 3 : Math.abs(i - idx);
-          if (i === idx) el.classList.add('active');
-          else if (dist === 1) el.classList.add('dof-1');
-          else if (dist === 2) el.classList.add('dof-2');
-          else el.classList.add('dof-far');
-        }
-        cachedPanelWords =
-          idx >= 0 && cachedLyricItems[idx]
-            ? [...cachedLyricItems[idx].querySelectorAll('.lyric-word')]
-            : [];
-        scrollActiveLyricIntoCenter(false);
-      }
-
-      // Word-by-word illumination (Better Lyrics TTML / Enhanced LRC OR char-weighted interpolation)
-      if (activeLyricIdx >= 0) {
-        const lineObj = parsedLyrics[activeLyricIdx];
-        const cinemaWords = cachedCinemaWords;
-        const panelWords = cachedPanelWords;
-
-        if (!lyricWordAnimToggle.checked) {
-          if (activeWordIdx !== -2) {
-            activeWordIdx = -2;
-            for (const list of [cinemaWords, panelWords]) {
-              for (const sp of list) {
-                sp.classList.add('spoken');
-                sp.classList.remove('word-active');
-              }
-            }
-          }
-        } else if (Array.isArray(lineObj.words) && lineObj.words.length > 0) {
-          let wordIdx = 0;
-          for (let wi = 0; wi < lineObj.words.length; wi++) {
-            if (t >= lineObj.words[wi].start) wordIdx = wi;
-            else break;
-          }
-          if (wordIdx !== activeWordIdx) {
-            activeWordIdx = wordIdx;
-            for (const list of [cinemaWords, panelWords]) {
-              for (let wi = 0; wi < list.length; wi++) {
-                const sp = list[wi];
-                const wMeta = lineObj.words[wi];
-                const isDone = wMeta ? t >= wMeta.end : wi < wordIdx;
-                sp.classList.toggle('spoken', wi < wordIdx || isDone);
-                sp.classList.toggle('word-active', wi === wordIdx && !isDone);
-              }
-            }
-          }
-        } else {
-          const lineStart = lineObj.time;
-          const nextTime =
-            activeLyricIdx + 1 < parsedLyrics.length
-              ? parsedLyrics[activeLyricIdx + 1].time
-              : lineStart + 4.0;
-          const totalWords = cinemaWords.length;
-          if (totalWords > 0) {
-            const totalChars = lineObj.text.length || totalWords * 4;
-            // Smart vocal active window so long instrumental breaks don't crawl slowly
-            const gap = Math.max(0.8, nextTime - lineStart);
-            const estActiveDur = Math.min(gap - 0.08, Math.max(1.0, totalWords * 0.34 + totalChars * 0.032));
-            const progress = Math.max(0, Math.min(0.999, (t - lineStart) / Math.max(0.6, estActiveDur)));
-
-            // Weight duration by word length for natural speech cadence
-            let totalWeight = 0;
-            for (let wi = 0; wi < totalWords; wi++) {
-              totalWeight += cinemaWords[wi].textContent.length + 1.5;
-            }
-            const targetWeight = progress * totalWeight;
-            let acc = 0;
-            let wordIdx = 0;
-            for (let wi = 0; wi < totalWords; wi++) {
-              acc += cinemaWords[wi].textContent.length + 1.5;
-              if (acc >= targetWeight) {
-                wordIdx = wi;
-                break;
-              }
-            }
-            if (wordIdx !== activeWordIdx) {
-              activeWordIdx = wordIdx;
-              for (const list of [cinemaWords, panelWords]) {
-                for (let wi = 0; wi < list.length; wi++) {
-                  list[wi].classList.toggle('spoken', wi < wordIdx);
-                  list[wi].classList.toggle('word-active', wi === wordIdx);
-                }
-              }
-            }
-          }
-        }
-      }
+      const idx = lineIndexAt(t);
+      if (idx !== activeLyricIdx) showLyricLine(idx);
+      if (activeLyricIdx >= 0) lightWords(parsedLyrics[activeLyricIdx], t);
     }
-
 
     const showCinema =
       (isWebOverlayMode || cinemaLyricsToggle.checked) &&
@@ -2455,6 +2485,9 @@
     if (fpsLimit > 0 && now - lastFrameTime < 1000 / fpsLimit) return;
 
     const dt = Math.min(0.05, (now - lastFrameTime) / 1000 || 0.016);
+    if (!lyricsPanel.classList.contains('hidden') || !studioPanel.classList.contains('hidden')) {
+      watchSmoothness(now - lastFrameTime, fpsLimit > 0 ? 1000 / fpsLimit : 0);
+    }
     lastFrameTime = now;
     timeSec += dt;
 
@@ -3037,6 +3070,118 @@
     });
   });
 
+  // --- COLLAPSIBLE SETTINGS, SEARCH, APP BLUR ---
+  const GROUPS_KEY = 'cobra_audio_open_groups';
+  const settingGroups = [...document.querySelectorAll('details.group')];
+  const settingAreas = [document.querySelector('#studio-panel .panel-body'), document.getElementById('lyrics-controls-drawer')];
+  const readJson = (key) => {
+    try {
+      return JSON.parse(localStorage.getItem(key) || 'null');
+    } catch (_) {
+      return null;
+    }
+  };
+  const isSearching = () => settingAreas.some((a) => a.classList.contains('searching'));
+
+  function setupSettingGroups() {
+    const saved = readJson(GROUPS_KEY);
+    settingGroups.forEach((g) => {
+      if (saved && g.dataset.group in saved) g.open = saved[g.dataset.group];
+      g.addEventListener('toggle', () => {
+        if (isSearching()) return; // opened by the search, not by the user
+        const all = Object.fromEntries(settingGroups.map((x) => [x.dataset.group, x.open]));
+        localStorage.setItem(GROUPS_KEY, JSON.stringify(all));
+      });
+    });
+
+    settingAreas.forEach((area) => {
+      const search = area.querySelector('.settings-search');
+      const groups = [...area.querySelectorAll('details.group')];
+      const empty = document.createElement('p');
+      empty.className = 'settings-empty';
+      empty.textContent = 'Tidak ada pengaturan yang cocok.';
+      area.appendChild(empty);
+      let openBefore = null;
+
+      const find = () => {
+        const words = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        if (words.length === 0) {
+          if (!openBefore) return;
+          groups.forEach((g, i) => (g.open = openBefore[i]));
+          openBefore = null;
+          area.querySelectorAll('.no-match').forEach((el) => el.classList.remove('no-match'));
+          area.classList.remove('nothing');
+          // "toggle" events arrive later; they still belong to the search.
+          setTimeout(() => !openBefore && area.classList.remove('searching'), 60);
+          return;
+        }
+        if (!openBefore) openBefore = groups.map((g) => g.open);
+        area.classList.add('searching');
+        const hit = (text) => words.every((w) => text.toLowerCase().includes(w));
+        let any = false;
+        groups.forEach((g) => {
+          const whole = hit(g.querySelector('.group-title').textContent);
+          let some = false;
+          for (const row of g.querySelector('.group-body').children) {
+            const match = whole || hit(`${row.textContent} ${row.title}`);
+            row.classList.toggle('no-match', !match);
+            some = some || match;
+          }
+          g.classList.toggle('no-match', !some);
+          g.open = some;
+          any = any || some;
+        });
+        area.classList.toggle('nothing', !any);
+      };
+      search.addEventListener('input', find);
+      search.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape' || !search.value) return;
+        e.stopPropagation();
+        search.value = '';
+        find();
+      });
+
+      area.querySelector('.settings-fold').addEventListener('click', () => {
+        const shown = groups.filter((g) => g.offsetParent !== null);
+        const open = !shown.some((g) => g.open);
+        shown.forEach((g) => (g.open = open));
+      });
+    });
+
+    // Switches in a header only switch; they do not fold the group.
+    document.querySelectorAll('.group-switch').forEach((el) => el.addEventListener('click', (e) => e.stopPropagation()));
+  }
+
+  // Blur of this app only. Kept outside the presets: it depends on the computer, not on the look.
+  const APP_BLUR_KEY = 'cobra_audio_app_blur';
+  const appBlurSelect = document.getElementById('app-blur-select');
+  const appBlurNote = document.getElementById('app-blur-note');
+  const APP_BLUR_NOTES = {
+    auto: 'Otomatis: mulai dari penuh, lalu turun ke ringan kalau tampilan mulai tersendat.',
+    slow: 'Otomatis: sekarang memakai ringan karena tampilan sempat tersendat.',
+    full: 'Penuh: semua efek kaca dan blur.',
+    light: 'Ringan: blur kecil tanpa pembiasan kaca.',
+    off: 'Mati: panel solid tanpa blur, paling ringan.',
+  };
+  let slowFrames = 0;
+  function setAppBlur(mode, slow = false) {
+    appBlurSelect.value = mode;
+    slowFrames = 0;
+    document.documentElement.dataset.appBlur = mode === 'auto' ? (slow ? 'light' : 'full') : mode;
+    appBlurNote.textContent = APP_BLUR_NOTES[slow ? 'slow' : mode];
+  }
+  // Called for every drawn frame while a panel is open.
+  function watchSmoothness(frameMs, wantedMs) {
+    if (appBlurSelect.value !== 'auto' || document.documentElement.dataset.appBlur !== 'full') return;
+    // Single hiccups (a song change, another program) are forgotten quickly; only lasting lag counts.
+    slowFrames = Math.max(0, slowFrames + (frameMs > Math.max(26, wantedMs * 1.6) ? 1 : -1.5));
+    if (slowFrames > 45) setAppBlur('auto', true);
+  }
+  appBlurSelect.addEventListener('change', () => {
+    setAppBlur(appBlurSelect.value);
+    localStorage.setItem(APP_BLUR_KEY, appBlurSelect.value);
+  });
+
   uiThemeSelect.addEventListener('change', () => {
     document.documentElement.dataset.uiTheme = uiThemeSelect.value;
     if (uiThemeSelect.value === 'liquid') updateLiquidGlassVars();
@@ -3093,8 +3238,8 @@
   lyricsCandidateSelect.addEventListener('change', (e) => {
     const idx = parseInt(e.target.value, 10);
     if (!Number.isNaN(idx) && lyricsCandidates[idx]) {
+      lyricsPickedByHand = true;
       applyLyricsCandidate(lyricsCandidates[idx]);
-      sendLyricsToOverlay();
     }
   });
 
@@ -3141,6 +3286,17 @@
     scheduleHudAutoHide();
   }
 
+  // One listener for all lines.
+  lyricsScrollBody.addEventListener('click', (e) => {
+    const item = e.target.closest('.lyric-item');
+    const line = item && isSyncedLyrics && parsedLyrics[Number(item.dataset.idx)];
+    if (!line) return;
+    userScrollAt = -1e9;
+    sendMediaControl('seek', Math.max(0, line.time - lyricOffsetSec));
+  });
+  for (const type of ['wheel', 'touchmove']) {
+    lyricsScrollBody.addEventListener(type, () => (userScrollAt = performance.now()), { passive: true });
+  }
   btnLyricsToggle.addEventListener('click', toggleLyricsPanel);
   btnCloseLyrics.addEventListener('click', () => lyricsPanel.classList.add('hidden'));
   if (btnGameOverlay) btnGameOverlay.addEventListener('click', () => toggleGameOverlay('toggle'));
@@ -3868,6 +4024,9 @@
   });
 
   // Boot
+  setupSettingGroups();
+  const savedBlur = localStorage.getItem(APP_BLUR_KEY);
+  setAppBlur(savedBlur in APP_BLUR_NOTES && savedBlur !== 'slow' ? savedBlur : 'auto');
   setupPairedControls();
   setupPanelResizers();
 

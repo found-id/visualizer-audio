@@ -280,7 +280,7 @@ impl Default for OverlayConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LyricWord {
     text: String,
@@ -288,7 +288,7 @@ struct LyricWord {
     end: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LyricLine {
     time: f64,
@@ -322,6 +322,10 @@ struct LyricsCandidate {
 struct ServerLyricsState {
     track_key: String,
     fetching: bool,
+    /// Song length the search was made with. Players often report it a moment after the title.
+    duration: f64,
+    /// Studio sent these lyrics: they are what the user sees there, so nothing replaces them.
+    from_studio: bool,
     version: u64,
     lines: Arc<Vec<LyricLine>>,
     offset_sec: f64,
@@ -1869,6 +1873,10 @@ fn send_smtc_command(state: &AppState, cmd: &str) -> bool {
 }
 
 fn set_overlay_lyrics(sl: &mut ServerLyricsState, lines: Vec<LyricLine>) {
+    // The same lyrics again: a new version would only restart the overlay's animation.
+    if !lines.is_empty() && *sl.lines == lines {
+        return;
+    }
     sl.lines = Arc::new(lines);
     sl.trans_lang.clear();
     sl.romanized.clear();
@@ -1950,11 +1958,18 @@ fn ensure_overlay_lyrics(state: &Arc<AppState>) {
     {
         let mut sl = state.server_lyrics.lock().unwrap();
         if sl.track_key == key {
-            return;
+            // The first search ran before the real length was known and may have picked another
+            // version of the song, seconds apart. Search again; the old lines stay until then.
+            if sl.fetching || sl.from_studio || duration <= 0.0 || (duration - sl.duration).abs() < 3.0 {
+                return;
+            }
+        } else {
+            sl.track_key = key.clone();
+            sl.from_studio = false;
+            set_overlay_lyrics(&mut sl, Vec::new());
         }
-        sl.track_key = key.clone();
+        sl.duration = duration;
         sl.fetching = true;
-        set_overlay_lyrics(&mut sl, Vec::new());
     }
     let st = Arc::clone(state);
     thread::spawn(move || {
@@ -1967,7 +1982,10 @@ fn ensure_overlay_lyrics(state: &Arc<AppState>) {
         // Ignore the answer when the song changed meanwhile, or Studio already chose lyrics.
         if sl.track_key == key && sl.fetching {
             sl.fetching = false;
-            set_overlay_lyrics(&mut sl, lines);
+            // Searching again found nothing: what is on screen is still the best there is.
+            if !lines.is_empty() || sl.lines.is_empty() {
+                set_overlay_lyrics(&mut sl, lines);
+            }
         }
         drop(sl);
         ensure_overlay_translation(&st);
@@ -2541,7 +2559,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
 
     if pathname.ends_with("/api/overlay-lyrics") {
         if method == "POST" {
-            // Lyrics picked or searched manually in Studio.
+            // Studio shows these lyrics: the overlay uses exactly the same ones.
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct Chosen {
@@ -2553,6 +2571,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                     let mut sl = state.server_lyrics.lock().unwrap();
                     sl.track_key = c.track_key;
                     sl.fetching = false;
+                    sl.from_studio = true;
                     set_overlay_lyrics(&mut sl, c.lines);
                     drop(sl);
                     ensure_overlay_translation(state);

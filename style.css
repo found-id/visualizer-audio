@@ -274,12 +274,10 @@ body {
   from {
     opacity: 0;
     transform: translateY(10px) scale(0.97);
-    filter: blur(4px);
   }
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
-    filter: blur(0);
   }
 }
 
@@ -310,12 +308,21 @@ body {
   0% {
     opacity: 0;
     transform: translateY(10px) scale(0.96);
-    filter: blur(5px);
   }
   100% {
     opacity: 1;
     transform: translateY(0) scale(1);
-    filter: blur(0);
+  }
+}
+
+@keyframes lineRiseIn-2 {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 
@@ -340,11 +347,10 @@ body {
 .lyric-line-prev,
 .lyric-line-next {
   font-size: calc(0.86rem * var(--lyric-scale));
-  color: rgba(255, 255, 255, 0.48);
+  color: transparent;
+  text-shadow: 0 0 calc(2.2px * var(--lyric-dof-blur)) rgba(255, 255, 255, 0.52), 0 2px 10px rgba(0, 0, 0, 0.7);
   font-weight: 500;
   min-height: 1.25em;
-  filter: blur(calc(1.1px * var(--lyric-dof-blur)));
-  transition: opacity 0.45s cubic-bezier(0.22, 1, 0.36, 1), transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), filter 0.45s ease;
 }
 
 .lyric-line-curr {
@@ -353,14 +359,15 @@ body {
   color: #ffffff;
   letter-spacing: -0.015em;
   padding: 2px 12px;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.3em;
+  text-align: center;
 }
 
 .lyric-line-curr.line-enter {
-  animation: lineRiseIn 0.48s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: lineRiseIn 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.lyric-line-curr.line-enter-2 {
+  animation: lineRiseIn-2 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .lyric-word {
@@ -368,10 +375,7 @@ body {
   color: rgba(255, 255, 255, 0.48);
   transition:
     color 0.28s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
-    text-shadow 0.3s ease,
-    opacity 0.3s ease;
-  will-change: transform, color;
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .lyric-word.spoken {
@@ -414,7 +418,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 58%;
+  max-height: 66%;
+  overscroll-behavior: contain;
   overflow-y: auto;
 }
 
@@ -645,11 +650,13 @@ html.transparent-web-overlay #lyrics-cinema {
 .lyrics-scroll-body {
   flex: 1;
   overflow-y: auto;
-  padding: 42% 18px;
+  position: relative; /* lines measure their place from here */
+  padding: 42% 10px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  scroll-behavior: smooth;
+  gap: 6px;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
 }
@@ -662,60 +669,51 @@ html.transparent-web-overlay #lyrics-cinema {
 }
 
 .lyric-item {
-  font-size: calc(0.92rem * var(--lyric-scale));
+  font-size: calc(0.95rem * var(--lyric-scale));
   font-weight: 600;
   line-height: 1.48;
-  color: var(--ui-muted);
-  opacity: 0.45;
+  color: transparent;
+  text-shadow: 0 0 calc(7px * var(--lyric-dof-blur)) var(--ui-muted);
+  opacity: 0.3;
   cursor: pointer;
-  padding: 5px 8px;
-  border-radius: 8px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.28em;
+  /* Room for the soft edge: drawing is cut off at the box. */
+  padding: 8px 12px;
+  border-radius: 10px;
+  transform: scale(0.95);
   transform-origin: left center;
-  transition:
-    opacity 0.52s cubic-bezier(0.22, 1, 0.36, 1),
-    color 0.45s ease,
-    transform 0.55s cubic-bezier(0.22, 1, 0.36, 1),
-    filter 0.55s cubic-bezier(0.22, 1, 0.36, 1),
-    background 0.2s ease;
+  /* Lines outside the view are skipped completely: no layout, no paint. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 42px;
+  transition: opacity 0.45s cubic-bezier(0.22, 1, 0.36, 1), transform 0.5s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .lyric-item.dof-1 {
-  opacity: 0.62;
-  filter: blur(calc(1.0px * var(--lyric-dof-blur)));
+  opacity: 0.66;
+  text-shadow: 0 0 calc(2px * var(--lyric-dof-blur)) var(--ui-muted);
   transform: scale(0.98);
 }
 
 .lyric-item.dof-2 {
-  opacity: 0.42;
-  filter: blur(calc(2.2px * var(--lyric-dof-blur)));
-  transform: scale(0.96);
-}
-
-.lyric-item.dof-far {
-  opacity: 0.24;
-  filter: blur(calc(3.6px * var(--lyric-dof-blur)));
-  transform: scale(0.94);
+  opacity: 0.46;
+  text-shadow: 0 0 calc(4.4px * var(--lyric-dof-blur)) var(--ui-muted);
+  transform: scale(0.965);
 }
 
 .lyric-item:hover {
+  color: var(--ui-muted);
+  text-shadow: none;
   opacity: 0.94;
-  filter: blur(0px);
   background: var(--ui-hover);
 }
 
 .lyric-item.active {
   color: var(--ui-text);
+  text-shadow: none;
   opacity: 1;
-  filter: blur(0px);
-  font-size: calc(1.05rem * var(--lyric-scale));
-  transform: translateX(4px) scale(1.03);
-}
-
-.lyric-item .lyric-word {
-  color: inherit;
+  /* Bigger by scale, not by font size: nothing around it has to be laid out again. */
+  transform: translateX(4px) scale(1.09);
+  width: calc(100% / 1.09 - 4px);
+  content-visibility: visible;
 }
 
 .lyric-item.active .lyric-word {
@@ -805,8 +803,8 @@ html.transparent-web-overlay #lyrics-cinema {
 
 .panel-tabs {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 3px;
+  grid-template-columns: repeat(7, auto);
+  gap: 2px;
   padding: 7px 8px;
   border-bottom: 1px solid var(--ui-border);
   background: var(--ui-surface);
@@ -837,15 +835,16 @@ html.transparent-web-overlay #lyrics-cinema {
 }
 
 .panel-body {
-  padding: 14px 16px;
+  padding: 12px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   flex: 1;
 }
 
 .tab-pane {
   display: none;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .tab-pane.active {
@@ -998,6 +997,263 @@ input[type="range"]:active::-webkit-slider-thumb {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 7px;
+}
+
+/* Collapsible settings: a closed group costs nothing, its content is not even laid out */
+.settings-tools {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.lyrics-controls-drawer .settings-tools {
+  margin-bottom: 0;
+}
+
+.settings-tools .icon-btn {
+  height: auto;
+  min-width: 32px;
+}
+
+.group {
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+  background: var(--ui-surface);
+  overflow: hidden;
+}
+
+.group > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+  transition: background 0.15s ease;
+}
+
+.group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.group > summary:hover {
+  background: var(--ui-hover);
+}
+
+.group > summary:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: -2px;
+}
+
+.chev {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--ui-muted);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.group[open] > summary .chev {
+  transform: rotate(90deg);
+}
+
+.group-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.group-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--ui-text);
+}
+
+.group-hint {
+  font-size: 0.7rem;
+  color: var(--ui-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.group[open] .group-hint {
+  display: none;
+}
+
+.group-master {
+  flex: none;
+  display: flex;
+}
+
+.group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 12px 14px;
+}
+
+.group[open] > .group-body {
+  animation: tabFadeIn 0.2s ease-out;
+}
+
+/* The group's own switch is off: its settings stay usable, but step back. */
+.group:has(.group-switch:not(:checked)) .group-body {
+  opacity: 0.55;
+}
+
+.group .tint-row .compact-select {
+  flex: none;
+  width: auto;
+  min-width: 86px;
+}
+
+.group .overlay-crud-box {
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+.group .overlay-custom-preset-list {
+  max-height: 240px;
+}
+
+.group-note {
+  font-size: 0.72rem;
+  line-height: 1.45;
+  color: var(--ui-muted);
+}
+
+.group .setting-head label {
+  font-size: 0.78rem;
+}
+
+.group .setting-head .compact-select {
+  max-width: 62%;
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--ui-text);
+  cursor: pointer;
+  min-height: 22px;
+}
+
+.switch-row input,
+.group-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--ui-input-bg);
+  border: 1px solid var(--ui-border);
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.switch-row input::after,
+.group-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ui-muted);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease;
+}
+
+.switch-row input:checked,
+.group-switch:checked {
+  background: var(--ui-accent);
+  border-color: var(--ui-accent);
+}
+
+.switch-row input:checked::after,
+.group-switch:checked::after {
+  transform: translateX(14px);
+  background: var(--ui-accent-text);
+}
+
+.switch-row input:focus-visible,
+.group-switch:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 2px;
+}
+
+/* Searching: every tab at once, only what matches */
+.searching .tab-pane,
+.searching .lyrics-tab-pane {
+  display: flex !important;
+  animation: none;
+}
+
+.searching .tab-pane:not(:has(.group:not(.no-match))),
+.searching .lyrics-tab-pane:not(:has(.group:not(.no-match))),
+.searching .no-match {
+  display: none !important;
+}
+
+.searching .tab-pane {
+  margin-bottom: 8px;
+}
+
+.settings-empty {
+  display: none;
+  text-align: center;
+  color: var(--ui-muted);
+  font-size: 0.78rem;
+  padding: 16px 0;
+}
+
+.searching.nothing .settings-empty {
+  display: block;
+}
+
+/* App blur: "light" drops the refraction filter and shrinks the blur, "off" uses solid panels */
+[data-app-blur="light"] :is(.glass-surface, .studio-panel, .lyrics-panel, .hud, .empty-card) {
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
+}
+
+[data-app-blur="light"] .lyric-item:not(.active, .dof-1, .dof-2, :hover) {
+  text-shadow: 0 0 calc(4.4px * var(--lyric-dof-blur)) var(--ui-muted);
+}
+
+[data-app-blur="off"] :is(.glass-surface, .studio-panel, .lyrics-panel, .hud, .empty-card) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-app-blur="off"] {
+  --lyric-dof-blur: 0 !important;
+}
+
+[data-app-blur="off"][data-ui-theme="dark"] {
+  --ui-bg: rgba(20, 19, 18, 0.97);
+}
+
+[data-app-blur="off"][data-ui-theme="light"] {
+  --ui-bg: rgba(250, 249, 245, 0.98);
+}
+
+[data-app-blur="off"][data-ui-theme="liquid"] .glass-surface {
+  background: rgba(22, 26, 36, 0.94);
 }
 
 /* Color Swatches & Pickers */

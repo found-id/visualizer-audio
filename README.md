@@ -25,6 +25,7 @@
   - **3–12 Bar Bass-to-High-Voice Spectrum**: Visual spektrum mini responsif langsung di control bar overlay.
   - **Font Satoshi + CJK Fallback**: Mendukung penuh lirik berbahasa Inggris, Indonesia, Mandarin, Jepang, dan Korea.
   - **Preset Bawaan & CRUD Manajemen Preset**: Simpan, perbarui, rename, dan hapus preset kustom Anda sendiri.
+- **⚙️ Pengaturan yang Rapi**: Semua opsi dikelompokkan, bisa dilipat, dan bisa dicari. Kalau terasa berat, turunkan **Studio → Performa → Blur Aplikasi**.
 - **🌏 Terjemahan & Romanisasi**: Baris arti (Indonesia/Inggris) atau romanisasi di bawah lirik non-Latin, di Studio dan overlay.
 - **🎙️ Better Lyrics Engine (`cobra-backend.rs`)**: Mengambil lirik *word-sync* dan *line-sync* secara paralel dari **Unison**, **LRCLIB**, dan **KuGou**.
 - **🪟 Smart Windows SMTC (`smtc-worker.ps1`)**: Mendeteksi Spotify, YouTube Music, Apple Music, dan browser secara otomatis dengan filter **Fokus App Musik** (anti sound effect / audio in-game).

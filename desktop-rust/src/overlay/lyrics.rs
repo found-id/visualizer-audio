@@ -33,6 +33,8 @@ pub struct Token {
 pub struct Line {
     pub start: f64,
     pub end: f64,
+    /// When the line moves in: `LEAD` early, but never while the line before is still being sung.
+    pub show: f64,
     /// Empty for instrumental passages, which are drawn as breathing dots.
     pub tokens: Vec<Token>,
     /// Translation or romanization shown below the line while it is sung.
@@ -43,10 +45,18 @@ impl Line {
     pub fn is_break(&self) -> bool {
         self.tokens.is_empty()
     }
+
+    /// `lead` is at most `LEAD`: styles with less motion need less of a head start.
+    pub fn shows_at(&self, lead: f64) -> f64 {
+        (self.show + LEAD - lead).min(self.start)
+    }
 }
 
 /// Instrumental passages shorter than this are not worth announcing.
 const MIN_BREAK: f64 = 6.0;
+
+/// Lines start moving this early, so they have arrived when the vocal starts.
+pub const LEAD: f64 = 0.24;
 
 pub fn is_cjk(c: char) -> bool {
     matches!(c as u32,
@@ -98,6 +108,7 @@ fn estimate_words(text: &str, start: f64, end: f64) -> Vec<Token> {
 pub fn parse(json: &[u8]) -> Vec<Line> {
     let raw: Vec<RawLine> = serde_json::from_slice(json).unwrap_or_default();
     let mut out: Vec<Line> = Vec::with_capacity(raw.len() + 4);
+    let mut busy_until = f64::MIN;
     for (i, r) in raw.iter().enumerate() {
         let next = raw.get(i + 1).map(|n| n.time);
         let blank = r.text.chars().all(|c| !c.is_alphanumeric());
@@ -124,15 +135,17 @@ pub fn parse(json: &[u8]) -> Vec<Line> {
         let timed = r.words.as_ref().is_some_and(|w| !w.is_empty());
 
         if i == 0 && r.time > 2.5 {
-            out.push(Line { start: f64::MIN, end: r.time, tokens: Vec::new(), sub: String::new() });
+            out.push(Line { start: f64::MIN, end: r.time, show: f64::MIN, tokens: Vec::new(), sub: String::new() });
         }
-        out.push(Line { start: r.time, end: r.end_time, tokens, sub: r.sub.clone() });
+        let show = (r.time - LEAD).max(busy_until.min(r.time)).max(out.last().map_or(f64::MIN, |l: &Line| l.show));
+        busy_until = if timed { sung_until } else { f64::MIN };
+        out.push(Line { start: r.time, end: r.end_time, show, tokens, sub: r.sub.clone() });
         if let Some(n) = next {
             if !blank && timed && n - sung_until > MIN_BREAK {
                 if let Some(l) = out.last_mut() {
                     l.end = l.end.min(sung_until + 0.5);
                 }
-                out.push(Line { start: sung_until + 0.5, end: n, tokens: Vec::new(), sub: String::new() });
+                out.push(Line { start: sung_until + 0.5, end: n, show: sung_until + 0.5, tokens: Vec::new(), sub: String::new() });
             }
         }
     }
@@ -140,8 +153,8 @@ pub fn parse(json: &[u8]) -> Vec<Line> {
 }
 
 /// Index of the line being sung at `t` (the first line before the song starts).
-pub fn line_at(lines: &[Line], t: f64) -> usize {
-    lines.partition_point(|l| l.start <= t).saturating_sub(1)
+pub fn line_at(lines: &[Line], t: f64, lead: f64) -> usize {
+    lines.partition_point(|l| l.shows_at(lead) <= t).saturating_sub(1)
 }
 
 /// An earlier line that is still being sung while `idx` is active (duets, overlapping vocals).
@@ -164,9 +177,11 @@ mod tests {
         assert_eq!(l[1].tokens.len(), 3);
         assert!(l[1].tokens.windows(2).all(|w| w[0].end <= w[1].start + 1e-9));
         assert!(l[1].tokens[2].end <= 14.0);
-        assert_eq!(line_at(&l, 0.0), 0);
-        assert_eq!(line_at(&l, 10.0), 1);
-        assert_eq!(line_at(&l, 25.0), 3);
+        assert_eq!(line_at(&l, 0.0, 0.0), 0);
+        assert_eq!(line_at(&l, 10.0, 0.0), 1);
+        assert_eq!(line_at(&l, 25.0, 0.0), 3);
+        assert_eq!(line_at(&l, 9.8, LEAD), 1, "moves in early");
+        assert_eq!(line_at(&l, 9.8, 0.04), 0);
     }
 
     #[test]
@@ -189,6 +204,16 @@ mod tests {
         let l = parse(j);
         assert_eq!(duet_at(&l, 1, 4.0), Some(0));
         assert_eq!(duet_at(&l, 2, 7.5), None);
+    }
+
+    #[test]
+    fn a_line_waits_until_the_one_before_is_sung() {
+        let l = parse(br#"[{"time":0,"endTime":4,"text":"a b","words":[{"text":"a","start":0,"end":2},{"text":"b","start":2,"end":3.9}]},
+            {"time":4,"endTime":8,"text":"c","words":null},{"time":8,"endTime":9,"text":"d","words":null}]"#);
+        assert_eq!(line_at(&l, 3.85, LEAD), 0);
+        assert_eq!(line_at(&l, 3.91, LEAD), 1);
+        assert_eq!(line_at(&l, 7.8, LEAD), 2);
+        assert!(l.windows(2).all(|w| w[0].show <= w[1].show));
     }
 
     #[test]
