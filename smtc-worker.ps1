@@ -121,6 +121,8 @@ function Score-MediaSession {
 }
 
 while ($true) {
+    # stdin closed = backend is gone. Without this check the worker kept running as an orphan.
+    if ($asyncStdin.IsCompleted) { exit }
     try {
         $pendingCmds = @()
         $cmd = $null
@@ -242,7 +244,7 @@ while ($true) {
 
             $coverChangedNow = $false
             # Re-read thumbnail right on track change, during the 3.5s settle window (for Brave/Spotify delayed thumbnails), or every ~2s
-            $shouldCheckCover = $forceRefresh -or ($now -lt $coverRefreshUntil) -or (($tickCount % 14) -eq 0)
+            $shouldCheckCover = $forceRefresh -or ($now -lt $coverRefreshUntil) -or (($tickCount % 20) -eq 0)
             if ($shouldCheckCover -and $props -and $props.Thumbnail) {
                 try {
                     $winStream = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
@@ -335,5 +337,9 @@ while ($true) {
     } catch {
         [Console]::WriteLine('SMTC_JSON:{"active":false}')
     }
-    Start-Sleep -Milliseconds 150
+    # Poll calmly, but react to a button press right away.
+    for ($w = 0; $w -lt 12; $w++) {
+        if (-not $cmdQueue.IsEmpty -or $asyncStdin.IsCompleted) { break }
+        Start-Sleep -Milliseconds 20
+    }
 }

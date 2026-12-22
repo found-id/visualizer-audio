@@ -97,9 +97,9 @@
             <span>Animasi Per Kata</span>
           </label>
           <div class="header-actions">
-            <button id="btn-lyric-offset-minus" class="icon-btn" title="Majukan Lirik -0.5s">-0.5s</button>
-            <span id="lyric-offset-val" class="freq-readout">0.0s</span>
-            <button id="btn-lyric-offset-plus" class="icon-btn" title="Mundurkan Lirik +0.5s">+0.5s</button>
+            <button id="btn-lyric-offset-minus" class="icon-btn" title="Lirik lebih lambat 0.5s (Shift+klik: 0.1s)">-0.5s</button>
+            <span id="lyric-offset-val" class="freq-readout" title="Klik untuk reset ke 0" style="cursor:pointer">0.0s</span>
+            <button id="btn-lyric-offset-plus" class="icon-btn" title="Lirik lebih cepat 0.5s (Shift+klik: 0.1s)">+0.5s</button>
           </div>
         </div>
       </div>
@@ -138,7 +138,7 @@
                 <option value="bottom">Bawah (Bottom)</option>
                 <option value="center">Tengah (Center)</option>
               </select>
-              <button id="btn-overlay-reset-pos" type="button" class="icon-btn" title="Reset posisi drag ke tengah">⌖</button>
+              <button id="btn-overlay-reset-pos" type="button" class="icon-btn" title="Kembalikan overlay ke posisi awal">⌖</button>
             </div>
           </div>
         </div>
@@ -160,6 +160,17 @@
               <option value="cobra">Cobra In-App (Bounce)</option>
               <option value="soft">Soft Fade</option>
               <option value="none">Tanpa Animasi</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-head">
+            <label for="overlay-fps-select">Batas FPS Overlay</label>
+            <select id="overlay-fps-select" class="select-input compact-select">
+              <option value="30">30 (Paling ringan)</option>
+              <option value="60" selected>60</option>
+              <option value="120">120</option>
+              <option value="144">144</option>
             </select>
           </div>
         </div>
@@ -214,7 +225,7 @@
         </div>
         <div class="setting-row">
           <div class="setting-head">
-            <label for="overlay-spectrum-style-select">Style Spectrum (5 Bar Bass)</label>
+            <label for="overlay-spectrum-style-select">Style Spectrum</label>
             <select id="overlay-spectrum-style-select" class="select-input compact-select">
               <option value="pill" selected>Symmetrical Pill</option>
               <option value="bars">Classic Bars</option>
@@ -261,6 +272,7 @@
         </div>
         <div class="toggle-grid">
           <label class="toggle-card" title="Memburamkan layar di belakang bar (saat aktif, overlay disembunyikan dari screenshot)"><input id="overlay-real-blur-toggle" type="checkbox" checked><span>Background Blur</span></label>
+          <label class="toggle-card" title="Kilau tepi atas dan warna latar yang lebih hidup"><input id="overlay-glass-toggle" type="checkbox" checked><span>Efek Kaca</span></label>
           <label class="toggle-card"><input id="overlay-lyrics-bg-toggle" type="checkbox"><span>BG Blur Lirik</span></label>
           <label class="toggle-card"><input id="overlay-bg-toggle" type="checkbox" checked><span>Background Bar</span></label>
           <label class="toggle-card"><input id="overlay-outline-toggle" type="checkbox" checked><span>Border Bar</span></label>
@@ -270,6 +282,8 @@
           <label class="toggle-card"><input id="overlay-text-outline-toggle" type="checkbox"><span>Outline Lirik</span></label>
           <label class="toggle-card"><input id="overlay-glow-toggle" type="checkbox"><span>Glow Lirik</span></label>
           <label class="toggle-card"><input id="overlay-controls-toggle" type="checkbox" checked><span>Tampilkan Bar</span></label>
+          <label class="toggle-card" title="Bar menghilang saat musik jalan. Muncul lagi saat ganti lagu, pause, atau kursor mendekat"><input id="overlay-autohide-toggle" type="checkbox"><span>Auto-hide Bar</span></label>
+          <label class="toggle-card"><input id="overlay-progress-toggle" type="checkbox" checked><span>Progress Lagu</span></label>
           <label class="toggle-card"><input id="overlay-prevnext-toggle" type="checkbox" checked><span>Baris Prev/Next</span></label>
           <label class="toggle-card"><input id="overlay-clickthrough-toggle" type="checkbox"><span>Tembus Klik Game</span></label>
         </div>
@@ -277,7 +291,7 @@
           <span style="font-size:12px; opacity:0.8;">Shortcut Tembus Klik Game:</span>
           <button id="btn-clickthrough-hotkey" type="button" class="btn btn-secondary btn-sm" title="Klik lalu tekan kombinasi tombol (mis. Alt+T atau F8)">Alt+T</button>
         </div>
-        <div class="shortcut-hint-pill">Shortcut: <b>G</b> Toggle Overlay • <b>Alt+O</b> / <b>Ctrl+Shift+L</b> Hide/Show Global • <b id="clickthrough-hotkey-hint">Alt+T</b> Tembus Klik</div>
+        <div class="shortcut-hint-pill">Shortcut: <b>G</b> Toggle Overlay • <b>Alt+O</b> / <b>Ctrl+Shift+L</b> Hide/Show Global • <b id="clickthrough-hotkey-hint">Alt+T</b> Tembus Klik • <b>Ctrl+Alt+Drag</b> Pindahkan overlay</div>
       </div>
     </div>
 

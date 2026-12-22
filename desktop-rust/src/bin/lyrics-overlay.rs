@@ -1,3009 +1,1253 @@
+//! Game lyrics overlay.
+//!
+//! Threads:
+//!   ui       draws; lyrics are positioned from a local clock, so motion is smooth at any poll rate
+//!   feed     polls cobra-backend for playback state/config, fetches the lyrics once per song
+//!   spectrum reads the persistent audio-bridge stream
+//!   input    global hotkeys, click-through hit testing, dragging, keeps the window on top
+//!   blur     captures and blurs what is behind the glass
+
 #![windows_subsystem = "windows"]
 
-use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[path = "../overlay/blur.rs"]
+mod blur;
+#[path = "../overlay/lyrics.rs"]
+mod lyrics;
+#[path = "../overlay/net.rs"]
+mod net;
+#[path = "../overlay/paint.rs"]
+mod paint;
+#[path = "../overlay/win.rs"]
+mod win;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, CursorIcon, FontData, FontDefinitions, FontFamily,
-    FontId, Galley, Pos2, Rect, Rounding, Sense, Shape, Stroke, TextureHandle, TextureOptions,
-    Vec2,
+    self,
+    epaint::RectShape,
+    text::{LayoutJob, TextFormat, TextWrapping},
+    Color32, ColorImage, CursorIcon, Galley, Painter, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
+use lyrics::{Line, Token};
+use net::{Anim, BgMode, Config, Feed};
+use paint::{ease_in_out, ease_out, lerp, mix, rgba, smoothstep, Glass, Icon, Scripts, TextFx};
+use win::{Hotkey, RectI};
 
-#[cfg(target_os = "windows")]
-mod backdrop_blur {
-    use std::ffi::c_void;
+const TITLE: &str = "Cobra Audio Overlay";
+const POS_FILE: &str = ".overlay-pos";
+/// Size of the previous/next line relative to the current one.
+const SUB: f32 = 0.64;
+/// Lines start moving slightly early so they have arrived when the vocal starts.
+const LEAD: f64 = 0.12;
+const BAR_H: f32 = 54.0;
 
-    type Hwnd = isize;
-    type Hdc = isize;
-    type Hbitmap = isize;
-    type Hgdiobj = isize;
-    type Bool = i32;
-
-    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
-    const SRCCOPY: u32 = 0x00CC_0020;
-    const HALFTONE: i32 = 4;
-    const DIB_RGB_COLORS: u32 = 0;
-
-    #[repr(C)]
-    struct WinRect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels_per_meter: i32,
-        bi_y_pels_per_meter: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-
-    #[repr(C)]
-    struct BitmapInfo {
-        bmi_header: BitmapInfoHeader,
-        bmi_colors: [u32; 1],
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
-        fn SetWindowDisplayAffinity(hwnd: Hwnd, affinity: u32) -> Bool;
-        fn GetWindowRect(hwnd: Hwnd, rect: *mut WinRect) -> Bool;
-        fn GetDC(hwnd: Hwnd) -> Hdc;
-        fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
-    }
-
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
-        fn DeleteDC(hdc: Hdc) -> Bool;
-        fn CreateDIBSection(
-            hdc: Hdc,
-            pbmi: *const BitmapInfo,
-            usage: u32,
-            ppv_bits: *mut *mut c_void,
-            h_section: isize,
-            offset: u32,
-        ) -> Hbitmap;
-        fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
-        fn DeleteObject(ho: Hgdiobj) -> Bool;
-        fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
-        fn StretchBlt(
-            hdc_dest: Hdc,
-            x_dest: i32,
-            y_dest: i32,
-            w_dest: i32,
-            h_dest: i32,
-            hdc_src: Hdc,
-            x_src: i32,
-            y_src: i32,
-            w_src: i32,
-            h_src: i32,
-            rop: u32,
-        ) -> Bool;
-    }
-
-    pub fn find_overlay_hwnd() -> isize {
-        let title: Vec<u16> = "Cobra Audio Overlay\0".encode_utf16().collect();
-        unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) }
-    }
-
-    pub fn set_exclude_from_capture(hwnd: isize, exclude: bool) -> bool {
-        if hwnd == 0 {
-            return false;
-        }
-        let flag = if exclude { WDA_EXCLUDEFROMCAPTURE } else { 0 };
-        unsafe { SetWindowDisplayAffinity(hwnd, flag) != 0 }
-    }
-
-    fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-        let inv = 1.0_f32 / ((r * 2 + 1) as f32);
-        for y in 0..h {
-            let row = y * w;
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for dx in -(r as isize)..=(r as isize) {
-                let x = dx.clamp(0, (w - 1) as isize) as usize;
-                let idx = (row + x) * 4;
-                sr += src[idx] as u32;
-                sg += src[idx + 1] as u32;
-                sb += src[idx + 2] as u32;
-            }
-            for x in 0..w {
-                let out_idx = (row + x) * 4;
-                dst[out_idx] = (sr as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 1] = (sg as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 2] = (sb as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 3] = 255;
-
-                let x_sub = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
-                let x_add = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
-                let i_sub = (row + x_sub) * 4;
-                let i_add = (row + x_add) * 4;
-                sr = sr + src[i_add] as u32 - src[i_sub] as u32;
-                sg = sg + src[i_add + 1] as u32 - src[i_sub + 1] as u32;
-                sb = sb + src[i_add + 2] as u32 - src[i_sub + 2] as u32;
-            }
-        }
-    }
-
-    fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-        let inv = 1.0_f32 / ((r * 2 + 1) as f32);
-        for x in 0..w {
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for dy in -(r as isize)..=(r as isize) {
-                let y = dy.clamp(0, (h - 1) as isize) as usize;
-                let idx = (y * w + x) * 4;
-                sr += src[idx] as u32;
-                sg += src[idx + 1] as u32;
-                sb += src[idx + 2] as u32;
-            }
-            for y in 0..h {
-                let out_idx = (y * w + x) * 4;
-                dst[out_idx] = (sr as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 1] = (sg as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 2] = (sb as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 3] = 255;
-
-                let y_sub = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
-                let y_add = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
-                let i_sub = (y_sub * w + x) * 4;
-                let i_add = (y_add * w + x) * 4;
-                sr = sr + src[i_add] as u32 - src[i_sub] as u32;
-                sg = sg + src[i_add + 1] as u32 - src[i_sub + 1] as u32;
-                sb = sb + src[i_add + 2] as u32 - src[i_sub + 2] as u32;
-            }
-        }
-    }
-
-    fn apply_rounded_mask_rect(bytes: &mut [u8], w: usize, h: usize, radius: f32) {
-        let wf = w as f32;
-        let hf = h as f32;
-        let r = radius.min(wf * 0.5).min(hf * 0.5);
-        for y in 0..h {
-            let py = y as f32 + 0.5;
-            let dy = if py < r {
-                r - py
-            } else if py > hf - r {
-                py - (hf - r)
-            } else {
-                0.0
-            };
-            if dy <= 0.0 {
-                continue;
-            }
-            for x in 0..w {
-                let px = x as f32 + 0.5;
-                let dx = if px < r {
-                    r - px
-                } else if px > wf - r {
-                    px - (wf - r)
-                } else {
-                    0.0
-                };
-                if dx > 0.0 {
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let idx = (y * w + x) * 4 + 3;
-                    if dist > r + 0.75 {
-                        bytes[idx] = 0;
-                    } else if dist > r - 0.75 {
-                        let cov = ((r + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
-                        bytes[idx] = (bytes[idx] as f32 * cov).round() as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    fn apply_feathered_tint_mask(
-        bytes: &mut [u8],
-        w: usize,
-        h: usize,
-        tint_rgb: [u8; 3],
-        tint_opacity: f32,
-        feather_px: f32,
-    ) {
-        let wf = w as f32;
-        let hf = h as f32;
-        let r = (hf * 0.5).min(wf * 0.5).max(1.0);
-        let f = feather_px.min(r).max(4.0);
-        let inner_r = (r - f).max(0.0);
-        let t = tint_opacity.clamp(0.0, 1.0);
-        let inv_t = 1.0 - t;
-        let tr = tint_rgb[0] as f32 * t;
-        let tg = tint_rgb[1] as f32 * t;
-        let tb = tint_rgb[2] as f32 * t;
-
-        for y in 0..h {
-            let py = y as f32 + 0.5;
-            let dy = (py - hf * 0.5).abs();
-            for x in 0..w {
-                let px = x as f32 + 0.5;
-                let dx = if px < r {
-                    r - px
-                } else if px > wf - r {
-                    px - (wf - r)
-                } else {
-                    0.0
-                };
-                let dist = (dx * dx + dy * dy).sqrt();
-                let u = ((dist - inner_r) / f).clamp(0.0, 1.0);
-                let alpha_mask = 0.5 + 0.5 * (u * std::f32::consts::PI).cos();
-
-                let idx = (y * w + x) * 4;
-                bytes[idx] = (bytes[idx] as f32 * inv_t + tr).round().clamp(0.0, 255.0) as u8;
-                bytes[idx + 1] = (bytes[idx + 1] as f32 * inv_t + tg).round().clamp(0.0, 255.0) as u8;
-                bytes[idx + 2] = (bytes[idx + 2] as f32 * inv_t + tb).round().clamp(0.0, 255.0) as u8;
-                bytes[idx + 3] = (255.0 * alpha_mask).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-
-    pub fn build_feathered_tint_image(
-        phys_w: i32,
-        phys_h: i32,
-        tint_rgb: [u8; 3],
-        tint_opacity: f32,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        if phys_w < 16 || phys_h < 12 {
-            return None;
-        }
-        let cap_w = ((phys_w / 2).clamp(64, 420)) as usize;
-        let cap_h = ((phys_h / 2).clamp(16, 128)) as usize;
-        let wf = cap_w as f32;
-        let hf = cap_h as f32;
-        let r = (hf * 0.5).min(wf * 0.5).max(1.0);
-        let f = (hf * 0.44).clamp(6.0, 28.0).min(r);
-        let inner_r = (r - f).max(0.0);
-        let base_a = 255.0 * tint_opacity.clamp(0.0, 1.0);
-
-        let mut rgba = vec![0u8; cap_w * cap_h * 4];
-        for y in 0..cap_h {
-            let py = y as f32 + 0.5;
-            let dy = (py - hf * 0.5).abs();
-            for x in 0..cap_w {
-                let px = x as f32 + 0.5;
-                let dx = if px < r {
-                    r - px
-                } else if px > wf - r {
-                    px - (wf - r)
-                } else {
-                    0.0
-                };
-                let dist = (dx * dx + dy * dy).sqrt();
-                let u = ((dist - inner_r) / f).clamp(0.0, 1.0);
-                let alpha_mask = 0.5 + 0.5 * (u * std::f32::consts::PI).cos();
-                let idx = (y * cap_w + x) * 4;
-                rgba[idx] = tint_rgb[0];
-                rgba[idx + 1] = tint_rgb[1];
-                rgba[idx + 2] = tint_rgb[2];
-                rgba[idx + 3] = (base_a * alpha_mask).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-        Some((cap_w, cap_h, rgba))
-    }
-
-    pub fn capture_blurred_bar(
-        hwnd: isize,
-        rel_left_px: i32,
-        rel_top_px: i32,
-        phys_w: i32,
-        phys_h: i32,
-        blur_radius_px: f32,
-        corner_radius_px: f32,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        capture_blurred_region_inner(
-            hwnd,
-            rel_left_px,
-            rel_top_px,
-            phys_w,
-            phys_h,
-            48,
-            blur_radius_px,
-            corner_radius_px,
-            None,
-        )
-    }
-
-    pub fn capture_blurred_lyrics(
-        hwnd: isize,
-        rel_left_px: i32,
-        rel_top_px: i32,
-        phys_w: i32,
-        phys_h: i32,
-        blur_radius_px: f32,
-        corner_radius_px: f32,
-        feathered_tint: Option<([u8; 3], f32)>,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        capture_blurred_region_inner(
-            hwnd,
-            rel_left_px,
-            rel_top_px,
-            phys_w,
-            phys_h,
-            128,
-            blur_radius_px,
-            corner_radius_px,
-            feathered_tint,
-        )
-    }
-
-    fn capture_blurred_region_inner(
-        hwnd: isize,
-        rel_left_px: i32,
-        rel_top_px: i32,
-        phys_w: i32,
-        phys_h: i32,
-        max_cap_h: i32,
-        blur_radius_px: f32,
-        corner_radius_px: f32,
-        feathered_tint: Option<([u8; 3], f32)>,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        if hwnd == 0 || phys_w < 16 || phys_h < 12 {
-            return None;
-        }
-        let mut wr = WinRect {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        unsafe {
-            if GetWindowRect(hwnd, &mut wr) == 0 {
-                return None;
-            }
-        }
-        let src_x = wr.left + rel_left_px;
-        let src_y = wr.top + rel_top_px;
-        let cap_w = ((phys_w / 2).clamp(64, 420)) as usize;
-        let cap_h = ((phys_h / 2).clamp(16, max_cap_h)) as usize;
-
-        unsafe {
-            let screen_dc = GetDC(0);
-            if screen_dc == 0 {
-                return None;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc == 0 {
-                ReleaseDC(0, screen_dc);
-                return None;
-            }
-            let bmi = BitmapInfo {
-                bmi_header: BitmapInfoHeader {
-                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: cap_w as i32,
-                    bi_height: -(cap_h as i32), // top-down DIB
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: 0,
-                    bi_size_image: 0,
-                    bi_x_pels_per_meter: 0,
-                    bi_y_pels_per_meter: 0,
-                    bi_clr_used: 0,
-                    bi_clr_important: 0,
-                },
-                bmi_colors: [0],
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
-            if hbmp == 0 || bits.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(0, screen_dc);
-                return None;
-            }
-            let old = SelectObject(mem_dc, hbmp);
-            SetStretchBltMode(mem_dc, HALFTONE);
-            let ok = StretchBlt(
-                mem_dc,
-                0,
-                0,
-                cap_w as i32,
-                cap_h as i32,
-                screen_dc,
-                src_x,
-                src_y,
-                phys_w,
-                phys_h,
-                SRCCOPY,
-            );
-            let mut rgba = Vec::new();
-            if ok != 0 {
-                let len = cap_w * cap_h * 4;
-                let raw = std::slice::from_raw_parts(bits as *const u8, len);
-                rgba.resize(len, 255);
-                for i in (0..len).step_by(4) {
-                    rgba[i] = raw[i + 2];     // R
-                    rgba[i + 1] = raw[i + 1]; // G
-                    rgba[i + 2] = raw[i];     // B
-                    rgba[i + 3] = 255;
-                }
-            }
-            SelectObject(mem_dc, old);
-            DeleteObject(hbmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(0, screen_dc);
-
-            if rgba.is_empty() || rgba.iter().step_by(4).all(|&r| r == rgba[0]) {
-                return None;
-            }
-
-            let r = ((blur_radius_px * 0.45).round() as usize).clamp(1, 14);
-            let mut tmp = vec![255u8; rgba.len()];
-            // 2-pass separable box blur approximates smooth Gaussian blur
-            box_blur_h(&rgba, &mut tmp, cap_w, cap_h, r);
-            box_blur_v(&tmp, &mut rgba, cap_w, cap_h, r);
-            box_blur_h(&rgba, &mut tmp, cap_w, cap_h, (r / 2).max(1));
-            box_blur_v(&tmp, &mut rgba, cap_w, cap_h, (r / 2).max(1));
-
-            if let Some((tint_rgb, tint_opacity)) = feathered_tint {
-                let feather_px = (cap_h as f32 * 0.44).clamp(6.0, 28.0);
-                apply_feathered_tint_mask(&mut rgba, cap_w, cap_h, tint_rgb, tint_opacity, feather_px);
-            } else {
-                let half_rad = (corner_radius_px * 0.5).max(2.0);
-                apply_rounded_mask_rect(&mut rgba, cap_w, cap_h, half_rad);
-            }
-            Some((cap_w, cap_h, rgba))
-        }
-    }
+/// Window areas (physical px) the input thread needs for hit testing.
+#[derive(Clone, Default)]
+struct Hit {
+    /// Reacts to the mouse; everything else lets clicks through to the game.
+    solid: Vec<RectI>,
+    drag: Option<RectI>,
+    bar: Option<RectI>,
+    /// Whole visible content, draggable while Ctrl+Alt is held.
+    all: Option<RectI>,
 }
 
-#[cfg(not(target_os = "windows"))]
-mod backdrop_blur {
-    pub fn find_overlay_hwnd() -> isize { 0 }
-    pub fn set_exclude_from_capture(_hwnd: isize, _exclude: bool) -> bool { false }
-    pub fn build_feathered_tint_image(
-        _phys_w: i32,
-        _phys_h: i32,
-        _tint_rgb: [u8; 3],
-        _tint_opacity: f32,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        None
-    }
-    pub fn capture_blurred_bar(
-        _hwnd: isize,
-        _rel_left_px: i32,
-        _rel_top_px: i32,
-        _phys_w: i32,
-        _phys_h: i32,
-        _blur_radius_px: f32,
-        _corner_radius_px: f32,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        None
-    }
-    pub fn capture_blurred_lyrics(
-        _hwnd: isize,
-        _rel_left_px: i32,
-        _rel_top_px: i32,
-        _phys_w: i32,
-        _phys_h: i32,
-        _blur_radius_px: f32,
-        _corner_radius_px: f32,
-        _feathered_tint: Option<([u8; 3], f32)>,
-    ) -> Option<(usize, usize, Vec<u8>)> {
-        None
-    }
+#[derive(Default)]
+struct Shared {
+    feed: Mutex<Feed>,
+    lyrics: Mutex<(u64, Arc<Vec<Line>>)>,
+    cover: Mutex<Option<Vec<u8>>>,
+    spectrum: Mutex<[f32; 12]>,
+    hit: Mutex<Hit>,
+    toast: Mutex<Option<(String, Instant)>>,
+    click_through: Mutex<Option<(bool, Instant)>>,
+    hwnd: AtomicIsize,
+    hidden: AtomicBool,
+    hover_bar: AtomicBool,
+    move_mode: AtomicBool,
 }
 
-#[cfg(target_os = "windows")]
-#[repr(C)]
-struct WinPoint {
-    x: i32,
-    y: i32,
-}
+type Poke = mpsc::Sender<()>;
 
-#[cfg(target_os = "windows")]
-#[repr(C)]
-struct WinHitRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[cfg(target_os = "windows")]
-extern "system" {
-    fn GetAsyncKeyState(vKey: i32) -> i16;
-    fn GetCursorPos(lpPoint: *mut WinPoint) -> i32;
-    fn GetWindowRect(hwnd: isize, lpRect: *mut WinHitRect) -> i32;
-}
-
-#[cfg(target_os = "windows")]
-fn is_cursor_in_rects(hwnd: isize, r1: Option<Rect>, r2: Option<Rect>, ppp: f32) -> bool {
-    if hwnd == 0 {
-        return true;
-    }
-    unsafe {
-        let mut pt = WinPoint { x: 0, y: 0 };
-        let mut wr = WinHitRect { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetCursorPos(&mut pt) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
-            return true;
-        }
-        let pad = 6.0;
-        let px = pt.x as f32;
-        let py = pt.y as f32;
-        let hit = |rect: Rect| {
-            let l = wr.left as f32 + (rect.min.x - pad) * ppp;
-            let t = wr.top as f32 + (rect.min.y - pad) * ppp;
-            let r = wr.left as f32 + (rect.max.x + pad) * ppp;
-            let b = wr.top as f32 + (rect.max.y + pad) * ppp;
-            px >= l && px <= r && py >= t && py <= b
-        };
-        r1.map(hit).unwrap_or(false) || r2.map(hit).unwrap_or(false)
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_cursor_in_rects(_hwnd: isize, _r1: Option<Rect>, _r2: Option<Rect>, _ppp: f32) -> bool {
-    true
-}
-
-#[cfg(target_os = "windows")]
-fn parse_vk(token: &str) -> Option<i32> {
-    let t = token.trim().to_ascii_uppercase();
-    if t.len() == 1 {
-        let b = t.as_bytes()[0];
-        if b.is_ascii_alphanumeric() {
-            return Some(b as i32);
-        }
-    }
-    if let Some(num) = t.strip_prefix('F') {
-        if let Ok(n) = num.parse::<i32>() {
-            if (1..=12).contains(&n) {
-                return Some(0x70 + n - 1);
-            }
-        }
-    }
-    match t.as_str() {
-        "SPACE" | " " => Some(0x20),
-        "TAB" => Some(0x09),
-        "INSERT" => Some(0x2D),
-        "DELETE" => Some(0x2E),
-        "HOME" => Some(0x24),
-        "END" => Some(0x23),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn is_custom_hotkey_down(hotkey: &str) -> bool {
-    let mut need_ctrl = false;
-    let mut need_alt = false;
-    let mut need_shift = false;
-    let mut main_vk: Option<i32> = None;
-    for part in hotkey.split('+') {
-        let p = part.trim().to_ascii_lowercase();
-        match p.as_str() {
-            "ctrl" | "control" => need_ctrl = true,
-            "alt" => need_alt = true,
-            "shift" => need_shift = true,
-            _ => main_vk = parse_vk(part),
-        }
-    }
-    let Some(vk) = main_vk else {
-        return false;
-    };
-    unsafe {
-        let down = |k: i32| (GetAsyncKeyState(k) as u16 & 0x8000) != 0;
-        if need_ctrl != down(0x11) {
-            return false;
-        }
-        if need_alt != down(0x12) {
-            return false;
-        }
-        if need_shift != down(0x10) {
-            return false;
-        }
-        down(vk)
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_custom_hotkey_down(_hotkey: &str) -> bool {
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn is_toggle_hotkey_down() -> bool {
-    // Ctrl + Shift + L  OR  Alt + O
-    unsafe {
-        let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
-        let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
-        let key_l = (GetAsyncKeyState(0x4C) as u16 & 0x8000) != 0;
-        let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
-        let key_o = (GetAsyncKeyState(0x4F) as u16 & 0x8000) != 0;
-        (ctrl && shift && key_l) || (alt && key_o)
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_toggle_hotkey_down() -> bool {
-    false
-}
-
-#[derive(Clone, PartialEq)]
-struct WordEntry {
-    text: String,
-    state: u8, // 0 = upcoming, 1 = spoken, 2 = active
-}
-
-#[derive(Clone, PartialEq)]
-struct OverlayFeed {
-    active: bool,
-    playing: bool,
-    loading: bool,
-    title: String,
-    artist: String,
-    cover_version: u64,
-    prev: String,
-    curr: String,
-    curr2: String,
-    next: String,
-    words: Vec<WordEntry>,
-    words2: Vec<WordEntry>,
-    pos: String,
-    bar_width: f32,
-    scale: f32,
-    opacity: f32,
-    show_prev_next: bool,
-    dof_blur: bool,
-    lyrics_style: String,
-    anim_style: String,
-    click_through: bool,
-    click_through_hotkey: String,
-    show_bg: bool,
-    glass_effect: bool,
-    real_blur: bool,
-    blur_radius: f32,
-    bar_radius: f32,
-    bg_color: [u8; 3],
-    bg_opacity: f32,
-    show_outline: bool,
-    outline_color: [u8; 3],
-    text_color: [u8; 3],
-    active_color: [u8; 3],
-    text_shadow: bool,
-    shadow_strength: f32,
-    text_glow: bool,
-    text_outline: bool,
-    show_spectrum: bool,
-    spectrum_style: String,
-    spectrum_bars: usize,
-    spectrum_gain: f32,
-    spectrum_color: [u8; 3],
-    lyrics_bg: bool,
-    lyrics_bg_mode: String,
-    lyrics_bg_opacity: f32,
-    show_controls: bool,
-    reset_pos_token: u64,
-    ad_active: bool,
-    ad_skippable: bool,
-}
-
-impl Default for OverlayFeed {
-    fn default() -> Self {
-        Self {
-            active: false,
-            playing: false,
-            loading: false,
-            title: String::new(),
-            artist: String::new(),
-            cover_version: 0,
-            prev: String::new(),
-            curr: "Menunggu musik...".to_string(),
-            curr2: String::new(),
-            next: String::new(),
-            words: Vec::new(),
-            words2: Vec::new(),
-            pos: "top".to_string(),
-            bar_width: 460.0,
-            scale: 1.15,
-            opacity: 0.95,
-            show_prev_next: true,
-            dof_blur: false,
-            lyrics_style: "cinema".to_string(),
-            anim_style: "apple".to_string(),
-            click_through: false,
-            click_through_hotkey: "Alt+T".to_string(),
-            show_bg: true,
-            glass_effect: true,
-            real_blur: true,
-            blur_radius: 10.0,
-            bar_radius: 16.0,
-            bg_color: [15, 16, 20],
-            bg_opacity: 0.68,
-            show_outline: true,
-            outline_color: [255, 255, 255],
-            text_color: [255, 255, 255],
-            active_color: [125, 211, 252],
-            text_shadow: true,
-            shadow_strength: 0.65,
-            text_glow: false,
-            text_outline: false,
-            show_spectrum: true,
-            spectrum_style: "pill".to_string(),
-            spectrum_bars: 7,
-            spectrum_gain: 1.35,
-            spectrum_color: [255, 255, 255],
-            lyrics_bg: false,
-            lyrics_bg_mode: "feather".to_string(),
-            lyrics_bg_opacity: 0.45,
-            show_controls: true,
-            reset_pos_token: 0,
-            ad_active: false,
-            ad_skippable: false,
-        }
-    }
-}
-
-fn parse_hex_color(s: &str, fallback: [u8; 3]) -> [u8; 3] {
-    let hex = s.trim().trim_start_matches('#');
-    if hex.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&hex[0..2], 16),
-            u8::from_str_radix(&hex[2..4], 16),
-            u8::from_str_radix(&hex[4..6], 16),
-        ) {
-            return [r, g, b];
-        }
-    }
-    fallback
-}
-
-fn http_get_bytes(path: &str) -> Option<Vec<u8>> {
-    let addr: SocketAddr = "127.0.0.1:19847".parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:19847\r\nConnection: close\r\n\r\n",
-        path
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-
-    let mut raw = Vec::with_capacity(4096);
-    let _ = stream.read_to_end(&mut raw);
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)?;
-    let header_str = String::from_utf8_lossy(&raw[..sep]);
-    let body = &raw[sep..];
-    if header_str.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        let mut decoded = Vec::with_capacity(body.len());
-        let mut idx = 0usize;
-        while idx < body.len() {
-            let Some(rel_crlf) = body[idx..].windows(2).position(|w| w == b"\r\n") else {
-                break;
-            };
-            let size_str = String::from_utf8_lossy(&body[idx..idx + rel_crlf]);
-            let size_hex = size_str.split(';').next().unwrap_or("").trim();
-            let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-                break;
-            };
-            idx += rel_crlf + 2;
-            if chunk_len == 0 || idx + chunk_len > body.len() {
-                break;
-            }
-            decoded.extend_from_slice(&body[idx..idx + chunk_len]);
-            idx += chunk_len + 2;
-        }
-        return Some(decoded);
-    }
-    Some(body.to_vec())
-}
-
-fn fetch_bass_spectrum(gain: f32, num_bars: usize) -> Option<[f32; 12]> {
-    let addr: SocketAddr = "127.0.0.1:19848".parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
-    // /low returns the first 256 FFT bins as raw bytes (Sub-bass ~20Hz up to High Voice ~4.5kHz).
-    // Much cheaper than the 2048-bin JSON, and it lets the bridge skip full-spectrum work while
-    // only the overlay is listening.
-    stream
-        .write_all(b"GET /low HTTP/1.1\r\nHost: 127.0.0.1:19848\r\nConnection: close\r\n\r\n")
-        .ok()?;
-    let mut raw = Vec::with_capacity(512);
-    let _ = stream.read_to_end(&mut raw);
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let body = &raw[sep..];
-
-    let mut bins = [0.0_f32; 256];
-    let count = body.len().min(256);
-    for (dst, &v) in bins.iter_mut().zip(body.iter()) {
-        *dst = v as f32 / 255.0;
-    }
-    if count < 12 {
-        return None;
-    }
-    let nb = num_bars.clamp(3, 12);
-    let mut out = [0.0_f32; 12];
-    let min_bin = 1.0_f32;
-    let max_bin = (count as f32).max(16.0);
-    for i in 0..nb {
-        let t0 = (i as f32) / (nb as f32);
-        let t1 = ((i + 1) as f32) / (nb as f32);
-        let s = (min_bin * (max_bin / min_bin).powf(t0)).floor() as usize;
-        let e = ((min_bin * (max_bin / min_bin).powf(t1)).ceil() as usize)
-            .max(s + 1)
-            .min(count);
-        let mut peak = 0.0_f32;
-        let mut sum = 0.0_f32;
-        for &v in &bins[s..e] {
-            sum += v;
-            if v > peak {
-                peak = v;
-            }
-        }
-        let avg = sum / (e - s).max(1) as f32;
-        let raw_lvl = (avg * 0.45 + peak * 0.55).clamp(0.0, 1.0);
-        // Perceptual boost + slight high-band tilt so mid/high voice bars move vividly alongside bass
-        let tilt = 1.0 + (i as f32 / nb.max(1) as f32) * 0.65;
-        out[i] = (raw_lvl.powf(0.75) * gain * tilt).clamp(0.0, 1.0);
-    }
-    Some(out)
-}
-
-fn send_bridge_get(path: String) {
+fn send(path: &str, poke: &Poke) {
+    let (path, poke) = (path.to_owned(), poke.clone());
     thread::spawn(move || {
-        let _ = http_get_bytes(&path);
+        net::get(&path);
+        let _ = poke.send(());
     });
 }
 
-fn send_media_cmd(cmd: &'static str) {
-    send_bridge_get(format!("/api/control?cmd={}", cmd));
-}
+// --- Background threads ---
 
-fn fetch_overlay_feed() -> Option<OverlayFeed> {
-    let bytes = http_get_bytes("/api/overlay-feed")?;
-    let body = String::from_utf8_lossy(&bytes);
-
-    let mut feed = OverlayFeed::default();
-    for line in body.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            match k {
-                "active" => feed.active = v == "1",
-                "playing" => feed.playing = v == "1",
-                "loading" => feed.loading = v == "1",
-                "title" => feed.title = v.to_string(),
-                "artist" => feed.artist = v.to_string(),
-                "cover_version" => feed.cover_version = v.parse::<u64>().unwrap_or(0),
-                "prev" => feed.prev = v.to_string(),
-                "curr" => feed.curr = v.to_string(),
-                "curr2" => feed.curr2 = v.to_string(),
-                "next" => feed.next = v.to_string(),
-                "pos" => feed.pos = v.to_string(),
-                "bar_w" => feed.bar_width = v.parse::<f32>().unwrap_or(460.0).clamp(320.0, 760.0),
-                "scale" => feed.scale = v.parse::<f32>().unwrap_or(1.15).clamp(0.7, 2.2),
-                "opacity" => feed.opacity = v.parse::<f32>().unwrap_or(0.95).clamp(0.25, 1.0),
-                "show_prev_next" => feed.show_prev_next = v == "1",
-                "dof_blur" => feed.dof_blur = v == "1",
-                "lyrics_style" => feed.lyrics_style = v.to_string(),
-                "anim_style" => feed.anim_style = v.to_string(),
-                "click_through" => feed.click_through = v == "1",
-                "click_through_hotkey" => {
-                    if !v.is_empty() {
-                        feed.click_through_hotkey = v.to_string();
-                    }
+fn feed_thread(sh: Arc<Shared>, ctx: egui::Context, rx: mpsc::Receiver<()>) {
+    let mut last_ok = Instant::now();
+    let (mut seq, mut cover_ver, mut lyr_ver) = (0u64, 0u64, u64::MAX);
+    loop {
+        let sent = Instant::now();
+        let feed = net::get("/api/overlay-feed").map(|b| net::parse_feed(&String::from_utf8_lossy(&b)));
+        let mut wait = 400;
+        if let Some(mut f) = feed {
+            last_ok = Instant::now();
+            seq += 1;
+            f.seq = seq;
+            // The position was sampled about half a round trip ago.
+            f.at = sent + sent.elapsed() / 2;
+            if f.cover_version != cover_ver {
+                let img = if f.cover_version == 0 { Some(Vec::new()) } else { net::get("/api/overlay-cover") };
+                if let Some(img) = img.filter(|i| i.is_empty() || i.len() == 96 * 96 * 4) {
+                    *sh.cover.lock().unwrap() = Some(img);
+                    cover_ver = f.cover_version;
                 }
-                "show_bg" => feed.show_bg = v == "1",
-                "glass_effect" => feed.glass_effect = v == "1",
-                "real_blur" => feed.real_blur = v == "1",
-                "blur_radius" => feed.blur_radius = v.parse::<f32>().unwrap_or(10.0).clamp(2.0, 24.0),
-                "bar_radius" => feed.bar_radius = v.parse::<f32>().unwrap_or(16.0).clamp(4.0, 28.0),
-                "bg_color" => feed.bg_color = parse_hex_color(v, [15, 16, 20]),
-                "bg_opacity" => feed.bg_opacity = v.parse::<f32>().unwrap_or(0.68).clamp(0.0, 1.0),
-                "show_outline" => feed.show_outline = v == "1",
-                "outline_color" => feed.outline_color = parse_hex_color(v, [255, 255, 255]),
-                "text_color" => feed.text_color = parse_hex_color(v, [255, 255, 255]),
-                "active_color" => feed.active_color = parse_hex_color(v, [125, 211, 252]),
-                "text_shadow" => feed.text_shadow = v == "1",
-                "shadow_strength" => feed.shadow_strength = v.parse::<f32>().unwrap_or(0.65).clamp(0.0, 1.0),
-                "text_glow" => feed.text_glow = v == "1",
-                "text_outline" => feed.text_outline = v == "1",
-                "show_spectrum" => feed.show_spectrum = v == "1",
-                "spectrum_style" => feed.spectrum_style = v.to_string(),
-                "spectrum_bars" => feed.spectrum_bars = v.parse::<usize>().unwrap_or(7).clamp(3, 12),
-                "spectrum_gain" => feed.spectrum_gain = v.parse::<f32>().unwrap_or(1.35).clamp(0.5, 3.0),
-                "spectrum_color" => feed.spectrum_color = parse_hex_color(v, [255, 255, 255]),
-                "lyrics_bg" => feed.lyrics_bg = v == "1",
-                "lyrics_bg_mode" => {
-                    if !v.is_empty() {
-                        feed.lyrics_bg_mode = v.to_string();
-                    }
+            }
+            if f.lyrics_version != lyr_ver {
+                if let Some(json) = net::get("/api/overlay-lyrics") {
+                    *sh.lyrics.lock().unwrap() = (f.lyrics_version, Arc::new(lyrics::parse(&json)));
+                    lyr_ver = f.lyrics_version;
                 }
-                "lyrics_bg_opacity" => feed.lyrics_bg_opacity = v.parse::<f32>().unwrap_or(0.45).clamp(0.0, 1.0),
-                "show_controls" => feed.show_controls = v == "1",
-                "reset_pos_token" => feed.reset_pos_token = v.parse::<u64>().unwrap_or(0),
-                "ad_active" => feed.ad_active = v == "1",
-                "ad_skippable" => feed.ad_skippable = v == "1",
-                "words" => {
-                    feed.words.clear();
-                    if !v.is_empty() {
-                        for item in v.split('\t') {
-                            if let Some((wt, ws)) = item.split_once('\x1f') {
-                                if !wt.is_empty() {
-                                    feed.words.push(WordEntry {
-                                        text: wt.to_string(),
-                                        state: ws.parse::<u8>().unwrap_or(0),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                "words2" => {
-                    feed.words2.clear();
-                    if !v.is_empty() {
-                        for item in v.split('\t') {
-                            if let Some((wt, ws)) = item.split_once('\x1f') {
-                                if !wt.is_empty() {
-                                    feed.words2.push(WordEntry {
-                                        text: wt.to_string(),
-                                        state: ws.parse::<u8>().unwrap_or(0),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
-        }
-    }
-    Some(feed)
-}
-
-fn install_app_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    let regular_candidates = [
-        r"assets\fonts\Satoshi-Regular.ttf",
-        r"assets\fonts\Satoshi-Medium.ttf",
-        r"C:\Windows\Fonts\Satoshi-Regular.ttf",
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    let bold_candidates = [
-        r"assets\fonts\Satoshi-Bold.ttf",
-        r"assets\fonts\Satoshi-Black.ttf",
-        r"C:\Windows\Fonts\Satoshi-Bold.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ];
-
-    for path in regular_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("app_regular".to_owned(), FontData::from_owned(bytes));
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.insert(0, "app_regular".to_owned());
-            }
-            break;
-        }
-    }
-
-    let mut bold_loaded = false;
-    for path in bold_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert("app_bold".to_owned(), FontData::from_owned(bytes));
-            fonts
-                .families
-                .insert(FontFamily::Name("bold".into()), vec!["app_bold".to_owned()]);
-            bold_loaded = true;
-            break;
-        }
-    }
-    if !bold_loaded {
-        fonts.families.insert(
-            FontFamily::Name("bold".into()),
-            fonts
-                .families
-                .get(&FontFamily::Proportional)
-                .cloned()
-                .unwrap_or_default(),
-        );
-    }
-
-    // CJK (Chinese / Japanese / Korean) fallback fonts so foreign lyrics never render as boxes
-    let cjk_candidates = [
-        ("cjk_zh", r"C:\Windows\Fonts\msyh.ttc"),
-        ("cjk_jp", r"C:\Windows\Fonts\YuGothM.ttc"),
-        ("cjk_kr", r"C:\Windows\Fonts\malgun.ttf"),
-    ];
-    for (name, path) in cjk_candidates {
-        if let Ok(bytes) = fs::read(path) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), FontData::from_owned(bytes));
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                fam.push(name.to_owned());
-            }
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Name("bold".into())) {
-                fam.push(name.to_owned());
-            }
-        }
-    }
-
-    ctx.set_fonts(fonts);
-}
-
-fn bold_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("bold".into()))
-}
-
-fn reg_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{}…", head)
-    }
-}
-
-/// Smooth cubic-bezier(0.22, 1, 0.36, 1)-like ease-out curve
-fn ease_out_expo_like(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - c).powi(3)
-}
-
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    // Smooth cosine ease-in-out for fluid, non-stiff motion
-    0.5 - 0.5 * (c * std::f32::consts::PI).cos()
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
-}
-
-fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32, alpha: u8) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    Color32::from_rgba_unmultiplied(
-        lerp(a[0] as f32, b[0] as f32, t).round() as u8,
-        lerp(a[1] as f32, b[1] as f32, t).round() as u8,
-        lerp(a[2] as f32, b[2] as f32, t).round() as u8,
-        alpha,
-    )
-}
-
-fn apply_rounded_mask_96(bytes: &mut [u8], radius: f32) {
-    let size = 96.0_f32;
-    let r = radius;
-    for y in 0..96 {
-        for x in 0..96 {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let dx = if px < r {
-                r - px
-            } else if px > size - r {
-                px - (size - r)
-            } else {
-                0.0
+            wait = match (sh.hidden.load(Relaxed), f.playing) {
+                (true, _) => 600,
+                (_, true) => 150,
+                (_, false) => 220,
             };
-            let dy = if py < r {
-                r - py
-            } else if py > size - r {
-                py - (size - r)
-            } else {
-                0.0
+            let repaint = {
+                let mut g = sh.feed.lock().unwrap();
+                // A hotkey toggle wins until the backend has certainly seen it. Checked here, under
+                // the lock, because the downloads above can take longer than a key press.
+                let mut ct = sh.click_through.lock().unwrap();
+                match *ct {
+                    Some((v, at)) if at.elapsed() < Duration::from_millis(1200) => f.cfg.click_through = v,
+                    _ => *ct = None,
+                }
+                drop(ct);
+                let same = g.cfg == f.cfg
+                    && (g.active, g.playing, g.loading, g.ad_skippable) == (f.active, f.playing, f.loading, f.ad_skippable)
+                    && (g.title == f.title && g.artist == f.artist)
+                    && (g.cover_version, g.lyrics_version) == (f.cover_version, f.lyrics_version)
+                    && (f.playing || (g.pos - f.pos).abs() < 0.05);
+                *g = f;
+                !same
             };
-            if dx > 0.0 && dy > 0.0 {
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist > r + 0.75 {
-                    bytes[(y * 96 + x) * 4 + 3] = 0;
-                } else if dist > r - 0.75 {
-                    let cov = ((r + 0.75 - dist) / 1.5).clamp(0.0, 1.0);
-                    let idx = (y * 96 + x) * 4 + 3;
-                    bytes[idx] = (bytes[idx] as f32 * cov).round() as u8;
+            if repaint && !sh.hidden.load(Relaxed) {
+                ctx.request_repaint();
+            }
+        } else if last_ok.elapsed() > Duration::from_secs(25) {
+            // Backend is gone for good.
+            win::request_close(sh.hwnd.load(Relaxed));
+            return;
+        }
+        let _ = rx.recv_timeout(Duration::from_millis(wait));
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+fn spectrum_thread(sh: Arc<Shared>, ctx: egui::Context) {
+    let wanted = || {
+        let c = sh.feed.lock().unwrap();
+        (c.cfg.show_controls && c.cfg.show_spectrum && !sh.hidden.load(Relaxed))
+            .then_some((c.cfg.spectrum_gain, c.cfg.spectrum_bars))
+    };
+    loop {
+        if wanted().is_some() {
+            if let Some(mut s) = net::SpectrumStream::open() {
+                while let Some((gain, n)) = wanted() {
+                    let Some(bins) = s.read() else { break };
+                    let bars = net::bars(&bins, gain, n);
+                    let was_idle = {
+                        let mut g = sh.spectrum.lock().unwrap();
+                        let idle = g.iter().all(|v| *v < 0.01);
+                        *g = bars;
+                        idle
+                    };
+                    if was_idle && bars.iter().any(|v| *v >= 0.01) {
+                        ctx.request_repaint();
+                    }
                 }
             }
+            *sh.spectrum.lock().unwrap() = [0.0; 12];
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn hits(r: &RectI, x: i32, y: i32, pad: i32) -> bool {
+    x >= r.left - pad && x < r.right + pad && y >= r.top - pad && y < r.bottom + pad
+}
+
+fn input_thread(sh: Arc<Shared>, ctx: egui::Context, poke: Poke) {
+    let toggle = [Hotkey::parse("Alt+O").unwrap(), Hotkey::parse("Ctrl+Shift+L").unwrap()];
+    let (mut toggle_was, mut ct_was, mut lmb_was) = (false, false, false);
+    let mut ct_src = String::new();
+    let mut ct_key: Option<Hotkey> = None;
+    let mut last_top = Instant::now();
+    let mut hover_since: Option<Instant> = None;
+    // Offset of the cursor inside the window, and whether it moved far enough to be a drag.
+    let mut drag: Option<(i32, i32, bool)> = None;
+
+    loop {
+        thread::sleep(Duration::from_millis(if drag.is_some() { 6 } else { 14 }));
+        let hwnd = sh.hwnd.load(Relaxed);
+        if !win::is_window(hwnd) {
+            continue;
+        }
+
+        let down = toggle.iter().any(Hotkey::is_down);
+        if down && !toggle_was {
+            let hide = !sh.hidden.load(Relaxed);
+            sh.hidden.store(hide, Relaxed);
+            if !hide {
+                win::show(hwnd, true);
+                win::assert_topmost(hwnd);
+                let _ = poke.send(());
+            }
+            ctx.request_repaint();
+        }
+        toggle_was = down;
+
+        let hidden = sh.hidden.load(Relaxed);
+        let (click_through, has_bar) = {
+            let f = sh.feed.lock().unwrap();
+            if f.cfg.click_through_hotkey != ct_src {
+                ct_src = f.cfg.click_through_hotkey.clone();
+                ct_key = Hotkey::parse(&ct_src);
+            }
+            (f.cfg.click_through, f.cfg.show_controls)
+        };
+        let down = ct_key.as_ref().is_some_and(Hotkey::is_down);
+        if down && !ct_was && !hidden {
+            let on = !click_through;
+            {
+                let mut f = sh.feed.lock().unwrap();
+                f.cfg.click_through = on;
+                *sh.click_through.lock().unwrap() = Some((on, Instant::now()));
+            }
+            let state = if on { "aktif" } else { "mati" };
+            *sh.toast.lock().unwrap() = Some((format!("Tembus klik {state}  ·  {ct_src}"), Instant::now()));
+            send(&format!("/api/control?cmd=set_clickthrough&val={}", on as u8), &poke);
+            ctx.request_repaint();
+        }
+        ct_was = down;
+
+        if hidden {
+            drag = None;
+            win::set_input_mode(hwnd, true);
+            continue;
+        }
+
+        let (Some((cx, cy)), Some(wr)) = (win::cursor(), win::window_rect(hwnd)) else { continue };
+        let (x, y) = (cx - wr.left, cy - wr.top);
+        let hit = sh.hit.lock().unwrap().clone();
+        let lmb = win::key_down(1);
+        let moving = win::key_down(0x11) && win::key_down(0x12) && !win::key_down(0x10);
+        let over_all = hit.all.is_some_and(|r| hits(&r, x, y, 4));
+        if sh.move_mode.swap(moving && (over_all || drag.is_some()), Relaxed) != (moving && (over_all || drag.is_some())) {
+            ctx.request_repaint();
+        }
+
+        // Short dwell time, so a cursor merely crossing the bar does not pop it open.
+        let over_bar = has_bar && !click_through && hit.bar.is_some_and(|r| hits(&r, x, y, 6));
+        hover_since = if over_bar { hover_since.or(Some(Instant::now())) } else { None };
+        let hover = hover_since.is_some_and(|t| t.elapsed() > Duration::from_millis(90));
+        if sh.hover_bar.swap(hover, Relaxed) != hover {
+            ctx.request_repaint();
+        }
+
+        if let Some((ox, oy, started)) = drag {
+            if !lmb {
+                drag = None;
+                if started {
+                    save_position(&sh, hwnd);
+                }
+            } else if started || (x - ox).abs() + (y - oy).abs() > 4 {
+                drag = Some((ox, oy, true));
+                let (mut nx, mut ny) = (cx - ox, cy - oy);
+                if let Some(m) = win::monitor_at(cx, cy) {
+                    // Magnetic horizontal centre, and never lose the bar off-screen.
+                    let mid = m.left + (m.w() - wr.w()) / 2;
+                    if (nx - mid).abs() < 14 {
+                        nx = mid;
+                    }
+                    ny = ny.clamp(m.top - wr.h() / 2, m.bottom - wr.h() / 2);
+                }
+                win::move_to(hwnd, nx, ny);
+            }
+            lmb_was = lmb;
+            continue;
+        }
+
+        let solid = (moving && over_all) || (!click_through && hit.solid.iter().any(|r| hits(r, x, y, 4)));
+        // Do not swap click-through halfway through a click.
+        if !lmb || !lmb_was {
+            win::set_input_mode(hwnd, !solid);
+        }
+        let grab = (moving && over_all) || (!click_through && hit.drag.is_some_and(|r| hits(&r, x, y, 0)));
+        if lmb && !lmb_was && grab {
+            drag = Some((x, y, false));
+        }
+        lmb_was = lmb;
+
+        if last_top.elapsed() > Duration::from_millis(1500) {
+            last_top = Instant::now();
+            win::assert_topmost(hwnd);
         }
     }
 }
 
-fn draw_icon_prev(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let bar = Rect::from_center_size(Pos2::new(c.x - 4.2, c.y), Vec2::new(1.8, 9.5));
-    painter.rect_filled(bar, Rounding::same(0.9), col);
-    let tri = vec![
-        Pos2::new(c.x - 2.2, c.y),
-        Pos2::new(c.x + 4.8, c.y - 4.8),
-        Pos2::new(c.x + 4.8, c.y + 4.8),
-    ];
-    painter.add(Shape::convex_polygon(tri, col, Stroke::NONE));
+/// Stored as "mode x y": horizontal centre and the edge the layout grows from.
+fn save_position(sh: &Shared, hwnd: isize) {
+    let Some(r) = win::window_rect(hwnd) else { return };
+    let mode = sh.feed.lock().unwrap().cfg.pos.clone();
+    let y = if mode == "bottom" { r.bottom } else { r.top };
+    let _ = std::fs::write(POS_FILE, format!("{mode} {} {y}", (r.left + r.right) / 2));
 }
 
-fn draw_icon_next(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let tri = vec![
-        Pos2::new(c.x + 2.2, c.y),
-        Pos2::new(c.x - 4.8, c.y - 4.8),
-        Pos2::new(c.x - 4.8, c.y + 4.8),
-    ];
-    painter.add(Shape::convex_polygon(tri, col, Stroke::NONE));
-    let bar = Rect::from_center_size(Pos2::new(c.x + 4.2, c.y), Vec2::new(1.8, 9.5));
-    painter.rect_filled(bar, Rounding::same(0.9), col);
-}
-
-fn draw_icon_play(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let tri = vec![
-        Pos2::new(c.x - 3.3, c.y - 5.2),
-        Pos2::new(c.x + 5.2, c.y),
-        Pos2::new(c.x - 3.3, c.y + 5.2),
-    ];
-    painter.add(Shape::convex_polygon(tri, col, Stroke::NONE));
-}
-
-fn draw_icon_pause(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let left = Rect::from_center_size(Pos2::new(c.x - 2.7, c.y), Vec2::new(2.6, 9.6));
-    let right = Rect::from_center_size(Pos2::new(c.x + 2.7, c.y), Vec2::new(2.6, 9.6));
-    painter.rect_filled(left, Rounding::same(1.0), col);
-    painter.rect_filled(right, Rounding::same(1.0), col);
-}
-
-fn draw_icon_studio(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let frame = Rect::from_center_size(c, Vec2::new(12.0, 10.2));
-    painter.rect_stroke(frame, Rounding::same(2.4), Stroke::new(1.4_f32, col));
-    painter.line_segment(
-        [
-            Pos2::new(frame.left() + 0.8, frame.top() + 3.2),
-            Pos2::new(frame.right() - 0.8, frame.top() + 3.2),
-        ],
-        Stroke::new(1.1_f32, col),
-    );
-    let b1 = Rect::from_min_max(
-        Pos2::new(c.x - 3.2, c.y + 0.6),
-        Pos2::new(c.x - 1.7, c.y + 3.4),
-    );
-    let b2 = Rect::from_min_max(
-        Pos2::new(c.x - 0.7, c.y - 0.6),
-        Pos2::new(c.x + 0.8, c.y + 3.4),
-    );
-    let b3 = Rect::from_min_max(
-        Pos2::new(c.x + 1.8, c.y + 1.2),
-        Pos2::new(c.x + 3.3, c.y + 3.4),
-    );
-    painter.rect_filled(b1, Rounding::same(0.5), col);
-    painter.rect_filled(b2, Rounding::same(0.5), col);
-    painter.rect_filled(b3, Rounding::same(0.5), col);
-}
-
-fn draw_icon_close(painter: &egui::Painter, c: Pos2, col: Color32) {
-    let d = 4.2;
-    let stroke = Stroke::new(1.65_f32, col);
-    painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
-    painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], stroke);
-}
-
-fn draw_icon_note(painter: &egui::Painter, c: Pos2, col: Color32) {
-    painter.circle_filled(Pos2::new(c.x - 3.5, c.y + 4.5), 2.7, col);
-    painter.circle_filled(Pos2::new(c.x + 4.2, c.y + 3.2), 2.7, col);
-    painter.line_segment(
-        [Pos2::new(c.x - 1.3, c.y + 4.5), Pos2::new(c.x - 1.3, c.y - 5.5)],
-        Stroke::new(1.8_f32, col),
-    );
-    painter.line_segment(
-        [Pos2::new(c.x + 6.4, c.y + 3.2), Pos2::new(c.x + 6.4, c.y - 6.8)],
-        Stroke::new(1.8_f32, col),
-    );
-    painter.line_segment(
-        [Pos2::new(c.x - 1.8, c.y - 5.5), Pos2::new(c.x + 6.9, c.y - 6.8)],
-        Stroke::new(2.4_f32, col),
-    );
-}
-
-fn draw_galley_effects(
-    painter: &egui::Painter,
-    top_left: Pos2,
-    galley: Arc<Galley>,
-    main_color: Color32,
-    shadow_alpha: u8,
-    text_outline: bool,
-    outline_alpha: u8,
-    glow_col: Option<Color32>,
-) {
-    if text_outline && outline_alpha > 2 {
-        let ol = Color32::from_rgba_unmultiplied(0, 0, 0, outline_alpha);
-        for (dx, dy) in [(-1.0_f32, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            painter.galley(top_left + Vec2::new(dx, dy), Arc::clone(&galley), ol);
-        }
+fn load_position(mode: &str) -> Option<(i32, i32)> {
+    let s = std::fs::read_to_string(POS_FILE).ok()?;
+    let mut it = s.split_whitespace();
+    if it.next()? != mode {
+        return None;
     }
-    if shadow_alpha > 2 {
-        let sh = Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha);
-        painter.galley(top_left + Vec2::new(0.0, 1.8), Arc::clone(&galley), sh);
+    let (x, y) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    let probe = if mode == "bottom" { y - 30 } else { y + 30 };
+    win::monitor_at(x, probe).map(|_| (x, y))
+}
+
+// --- UI ---
+
+struct Laid {
+    /// (token index, galley, centre relative to the block centre)
+    items: Vec<(usize, Arc<Galley>, Vec2)>,
+    size: Vec2,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pose {
+    y: f32,
+    scale: f32,
+    alpha: f32,
+}
+
+impl Pose {
+    fn lerp(self, to: Pose, e: f32) -> Pose {
+        Pose { y: lerp(self.y, to.y, e), scale: lerp(self.scale, to.scale, e), alpha: lerp(self.alpha, to.alpha, e) }
     }
-    if let Some(gc) = glow_col {
-        for (dx, dy) in [(-0.85_f32, -0.85), (0.85, 0.85)] {
-            painter.galley(top_left + Vec2::new(dx, dy), Arc::clone(&galley), gc);
-        }
-    }
-    painter.galley(top_left, galley, main_color);
 }
 
-fn layout_wrapped_centered(
-    ctx: &egui::Context,
-    text: &str,
-    font: FontId,
-    max_width: f32,
-) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::simple(
-        text.to_string(),
-        font,
-        Color32::PLACEHOLDER,
-        max_width.max(120.0),
-    );
-    job.halign = Align::Center;
-    ctx.fonts(|f| f.layout_job(job))
+struct App {
+    sh: Arc<Shared>,
+    poke: Poke,
+    backdrop: blur::Backdrop,
+    plate: Option<paint::Backplate>,
+    scripts: Scripts,
+
+    last_frame: Instant,
+    vis: f32,
+    shown: bool,
+    closing: bool,
+    placed: Option<(i32, i32, String, u64)>,
+
+    seen_seq: u64,
+    clock_pos: f64,
+    clock_at: Instant,
+    clock_run: bool,
+
+    track: String,
+    track_at: Instant,
+    cover: Option<TextureHandle>,
+    old_cover: Option<TextureHandle>,
+    cover_at: Instant,
+    optimistic: Option<(bool, Instant)>,
+    bar_vis: f32,
+    bar_until: Instant,
+    ad_vis: f32,
+    levels: [f32; 12],
+
+    lines: Arc<Vec<Line>>,
+    lines_key: (u64, u8),
+    missing_at: Instant,
+    state: (usize, Option<usize>),
+    state_at: Instant,
+    from: HashMap<usize, Pose>,
+    poses: HashMap<usize, Pose>,
+    bg_rect: Option<Rect>,
 }
 
-fn draw_wrapped_subline(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    cx: f32,
-    cy: f32,
-    max_width: f32,
-    text: &str,
-    font: FontId,
-    rgb: [u8; 3],
-    base_alpha: f32,
-    shadow_strength: f32,
-    text_outline: bool,
-    soft_fade: bool,
-) -> f32 {
-    if text.is_empty() || base_alpha <= 0.01 {
-        return 0.0;
-    }
-    let galley = layout_wrapped_centered(ctx, text, font, max_width);
-    let size = galley.size();
-    // With Align::Center, galley.rect is already centered around x = 0
-    let anchor = Pos2::new(cx, cy - size.y * 0.5);
-
-    let sh_a = (165.0 * shadow_strength * base_alpha).round().clamp(0.0, 255.0) as u8;
-    let ol_a = (150.0 * base_alpha).round().clamp(0.0, 255.0) as u8;
-    let main_a = if soft_fade {
-        (105.0 * base_alpha).round().clamp(0.0, 255.0) as u8
-    } else {
-        (135.0 * base_alpha).round().clamp(0.0, 255.0) as u8
-    };
-    let main_col = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], main_a);
-    let glow_col = if soft_fade {
-        let ga = (28.0 * base_alpha).round().clamp(0.0, 255.0) as u8;
-        Some(Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], ga))
-    } else {
-        None
-    };
-
-    draw_galley_effects(
-        painter,
-        anchor,
-        galley,
-        main_col,
-        sh_a,
-        text_outline,
-        ol_a,
-        glow_col,
-    );
-    size.y
+fn approach(cur: &mut f32, target: f32, step: f32) -> bool {
+    let d = target - *cur;
+    *cur = if d.abs() <= step { target } else { *cur + step * d.signum() };
+    *cur != target
 }
 
-#[derive(Clone)]
-struct WordAnim {
-    state: u8,
-    changed_at: Instant,
-}
-
-struct LyricsOverlayApp {
-    state: Arc<Mutex<OverlayFeed>>,
-    cover_rgba: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
-    bass_targets: Arc<Mutex<[f32; 12]>>,
-    bass_levels: [f32; 12],
-    hidden_by_hotkey: Arc<AtomicBool>,
-    bar_hit_rect: Arc<Mutex<(Option<Rect>, Option<Rect>, f32)>>,
-    cover_tex: Option<TextureHandle>,
-    loaded_cover_ver: u64,
-    backdrop_tex: Option<TextureHandle>,
-    lyrics_backdrop_tex: Option<TextureHandle>,
-    prev_backdrop_tex: Option<TextureHandle>,
-    next_backdrop_tex: Option<TextureHandle>,
-    last_feathered_sig: (i32, i32, [u8; 3], u8),
-    overlay_hwnd: isize,
-    capture_excluded: bool,
-    last_backdrop_at: Instant,
-    last_lyrics_backdrop_at: Instant,
-    last_pos_mode: String,
-    last_click_through: bool,
-    last_hidden_state: bool,
-    last_mon_size: Vec2,
-    last_win_size: Vec2,
-    last_reset_token: u64,
-    user_moved: bool,
-    optimistic_playing: Option<(bool, Instant)>,
-    // Animation tracking matching app.js + style.css
-    last_curr_text: String,
-    last_prev_text: String,
-    prev_outgoing_text: String,
-    line_enter_at: Instant,
-    word_anims: Vec<WordAnim>,
-}
-
-impl LyricsOverlayApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        state: Arc<Mutex<OverlayFeed>>,
-        cover_rgba: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
-        hidden_by_hotkey: Arc<AtomicBool>,
-        bar_hit_rect: Arc<Mutex<(Option<Rect>, Option<Rect>, f32)>>,
-        bass_targets: Arc<Mutex<[f32; 12]>>,
-    ) -> Self {
+impl App {
+    fn new(cc: &eframe::CreationContext, sh: Arc<Shared>, poke: Poke) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        install_app_fonts(&cc.egui_ctx);
+        paint::install_fonts(&cc.egui_ctx, Scripts::default());
+        let ctx = cc.egui_ctx.clone();
+        let now = Instant::now();
         Self {
-            state,
-            cover_rgba,
-            bass_targets,
-            bass_levels: [0.0; 12],
-            hidden_by_hotkey,
-            bar_hit_rect,
-            cover_tex: None,
-            loaded_cover_ver: 0,
-            backdrop_tex: None,
-            lyrics_backdrop_tex: None,
-            prev_backdrop_tex: None,
-            next_backdrop_tex: None,
-            last_feathered_sig: (0, 0, [0, 0, 0], 0),
-            overlay_hwnd: 0,
-            capture_excluded: false,
-            last_backdrop_at: Instant::now() - Duration::from_secs(1),
-            last_lyrics_backdrop_at: Instant::now() - Duration::from_secs(1),
-            last_pos_mode: String::new(),
-            last_click_through: false,
-            last_hidden_state: false,
-            last_mon_size: Vec2::ZERO,
-            last_win_size: Vec2::ZERO,
-            last_reset_token: 0,
-            user_moved: false,
-            optimistic_playing: None,
-            last_curr_text: String::new(),
-            last_prev_text: String::new(),
-            prev_outgoing_text: String::new(),
-            line_enter_at: Instant::now() - Duration::from_secs(2),
-            word_anims: Vec::new(),
+            sh,
+            poke,
+            backdrop: blur::Backdrop::spawn(move || ctx.request_repaint()),
+            plate: None,
+            scripts: Scripts::default(),
+            last_frame: now,
+            vis: 0.0,
+            shown: true,
+            closing: false,
+            placed: None,
+            seen_seq: 0,
+            clock_pos: 0.0,
+            clock_at: now,
+            clock_run: false,
+            track: String::new(),
+            track_at: now,
+            cover: None,
+            old_cover: None,
+            cover_at: now,
+            optimistic: None,
+            bar_vis: 1.0,
+            bar_until: now + Duration::from_secs(4),
+            ad_vis: 0.0,
+            levels: [0.0; 12],
+            lines: Arc::default(),
+            lines_key: (u64::MAX, 0),
+            missing_at: now,
+            state: (0, None),
+            state_at: now,
+            from: HashMap::new(),
+            poses: HashMap::new(),
+            bg_rect: None,
         }
+    }
+
+    fn clock(&self, now: Instant) -> f64 {
+        self.clock_pos + if self.clock_run { now.duration_since(self.clock_at).as_secs_f64() } else { 0.0 }
+    }
+
+    fn sync_clock(&mut self, f: &Feed, now: Instant, new_track: bool) {
+        if f.seq == self.seen_seq {
+            return;
+        }
+        self.seen_seq = f.seq;
+        let target = f.pos + if f.playing { now.saturating_duration_since(f.at).as_secs_f64() } else { 0.0 };
+        let cur = self.clock(now);
+        let jump = new_track || !f.playing || !self.clock_run || (target - cur).abs() > 0.3;
+        // Small differences are measurement jitter: glide instead of stuttering.
+        self.clock_pos = if jump { target } else { cur + (target - cur) * 0.15 };
+        self.clock_at = now;
+        self.clock_run = f.playing;
+    }
+
+    /// Window size only depends on settings. Resizing it per lyric line made the overlay flicker.
+    fn place(&mut self, ctx: &egui::Context, cfg: &Config) {
+        let hwnd = self.sh.hwnd.load(Relaxed);
+        if hwnd == 0 {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let row = 21.5 * 1.24 * cfg.scale;
+        let mut h = row * 3.4 + 24.0 + 36.0;
+        if cfg.show_prev_next {
+            h += 2.0 * (row * SUB * 2.0 + 12.0 * cfg.scale);
+        }
+        if cfg.show_controls {
+            h += BAR_H + 18.0;
+        }
+        let mut w = (500.0 * cfg.scale).max(400.0);
+        if cfg.show_controls {
+            w = w.max(cfg.bar_width + 28.0);
+        }
+        let mon = win::monitor_of(hwnd).unwrap_or(RectI { left: 0, top: 0, right: 1920, bottom: 1080 });
+        let wpx = ((w * ppp) as i32).min(mon.w() - 16);
+        let hpx = ((h * ppp) as i32).min(mon.h() - 16);
+        let key = (wpx, hpx, cfg.pos.clone(), cfg.reset_pos_token);
+        if self.placed.as_ref() == Some(&key) {
+            return;
+        }
+        let first = self.placed.is_none();
+        // First feed has not arrived yet: the defaults must not wipe a stored position.
+        let reset = self.seen_seq > 1 && self.placed.as_ref().is_some_and(|p| p.3 != key.3 || p.2 != key.2);
+        if reset {
+            let _ = std::fs::remove_file(POS_FILE);
+        }
+        let m = (10.0 * ppp) as i32;
+        let (cx, edge) = load_position(&cfg.pos).unwrap_or((
+            mon.left + mon.w() / 2,
+            match cfg.pos.as_str() {
+                "bottom" => mon.bottom - m * 3,
+                "center" => mon.top + (mon.h() - hpx) / 2,
+                _ => mon.top + m,
+            },
+        ));
+        let y = if cfg.pos == "bottom" { edge - hpx } else { edge };
+        win::place(hwnd, cx - wpx / 2, y, wpx, hpx);
+        if first {
+            win::assert_topmost(hwnd);
+        }
+        self.placed = Some(key);
+    }
+
+    /// Picks what the lyrics area shows: real lyrics, a loading pulse, or a short notice.
+    fn pick_lines(&mut self, f: &Feed, now: Instant) {
+        let (ver, real) = self.sh.lyrics.lock().unwrap().clone();
+        let current = ver == f.lyrics_version;
+        let kind = if !f.active {
+            1
+        } else if current && !real.is_empty() {
+            0
+        } else if f.loading || !current {
+            2
+        } else if self.lines_key.1 == 4 && self.lines_key.0 == ver
+            || self.lines_key.1 == 3 && now.duration_since(self.missing_at) > Duration::from_secs(5)
+        {
+            4
+        } else {
+            3
+        };
+        let key = (ver, kind);
+        if key == self.lines_key {
+            return;
+        }
+        if kind == 3 {
+            self.missing_at = now;
+        }
+        let note = |s: &str| {
+            let tokens = s
+                .split(' ')
+                .map(|w| Token { text: w.into(), start: f64::MIN, end: f64::MIN, glue: false })
+                .collect();
+            Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens }])
+        };
+        self.lines_key = key;
+        self.lines = match kind {
+            0 => real,
+            1 => note("Menunggu musik"),
+            2 => Arc::new(vec![Line { start: f64::MIN, end: f64::MAX, tokens: Vec::new() }]),
+            3 => note("Lirik tersinkron tidak tersedia"),
+            _ => Arc::default(),
+        };
+        self.poses.clear();
+        self.from.clear();
+        self.state = (usize::MAX, None);
+    }
+
+    fn lay(p: &Painter, line: &Line, size: f32, max_w: f32) -> Laid {
+        let font = paint::bold(size);
+        let one = |s: &str| p.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        let space = one(" ").size().x.max(size * 0.24);
+        let row_h = size * 1.24;
+        if line.is_break() {
+            return Laid { items: Vec::new(), size: Vec2::new(size * 2.4, row_h) };
+        }
+        let galleys: Vec<_> = line.tokens.iter().map(|t| one(&t.text)).collect();
+        // Balanced wrapping: "one long row + a single orphan word" reads badly.
+        let total: f32 = galleys.iter().zip(&line.tokens).map(|(g, t)| g.size().x + if t.glue { 0.0 } else { space }).sum();
+        let rows = (total / max_w).ceil().max(1.0);
+        let limit = if rows > 1.0 { (total / rows * 1.12).clamp(max_w * 0.55, max_w) } else { max_w };
+
+        let mut out: Vec<Vec<(usize, Arc<Galley>, f32)>> = vec![Vec::new()];
+        let mut widths = vec![0.0f32];
+        for (i, g) in galleys.into_iter().enumerate() {
+            let w = g.size().x;
+            let (row, rw) = (out.last_mut().unwrap(), widths.last_mut().unwrap());
+            let gap = if row.is_empty() || line.tokens[i].glue { 0.0 } else { space };
+            if !row.is_empty() && *rw + gap + w > limit {
+                out.push(vec![(i, g, w * 0.5)]);
+                widths.push(w);
+            } else {
+                row.push((i, g, *rw + gap + w * 0.5));
+                *rw += gap + w;
+            }
+        }
+        let size = Vec2::new(widths.iter().copied().fold(0.0, f32::max), row_h * out.len() as f32);
+        let mut items = Vec::new();
+        for (r, row) in out.into_iter().enumerate() {
+            let y = (r as f32 + 0.5) * row_h - size.y * 0.5;
+            items.extend(row.into_iter().map(|(i, g, x)| (i, g, Vec2::new(x - widths[r] * 0.5, y))));
+        }
+        Laid { items, size }
+    }
+
+    /// Returns the seconds until the next frame is needed, if any.
+    fn draw_lyrics(&mut self, p: &Painter, cfg: &Config, now: Instant, area: Rect, t: f64, op: f32, dt: f32) -> Option<f64> {
+        let lines = Arc::clone(&self.lines);
+        if lines.is_empty() {
+            self.bg_rect = None;
+            return None;
+        }
+        let real = self.lines_key.1 == 0;
+        let idx = lyrics::line_at(&lines, t + LEAD);
+        let state = (idx, lyrics::duet_at(&lines, idx, t));
+        if state != self.state {
+            self.from = std::mem::take(&mut self.poses);
+            self.state = state;
+            self.state_at = now;
+        }
+        let (idx, duet) = state;
+        let s = cfg.scale;
+        let base = 21.5 * s;
+        let max_w = area.width() - 28.0;
+        let gap = 7.0 * s;
+        let lo = idx.saturating_sub(2);
+        let hi = (idx + 2).min(lines.len() - 1);
+        let laid: Vec<Laid> = (lo..=hi).map(|i| Self::lay(p, &lines[i], base, max_w)).collect();
+        let height = |i: Option<usize>| i.and_then(|i| laid.get(i.checked_sub(lo)?)).map_or(base * 1.24, |l| l.size.y);
+
+        // Resting positions of the current state.
+        let pn = cfg.show_prev_next && real;
+        let prev = idx.checked_sub(1).filter(|i| Some(*i) != duet);
+        let (h_prev, h_cur, h_next) = (height(prev) * SUB, height(Some(idx)), height(Some(idx + 1)) * SUB);
+        let h_duet = duet.map_or(0.0, |d| height(Some(d)) * 0.86 + gap * 0.6);
+        let top = if cfg.pos == "bottom" {
+            area.bottom() - if pn { h_next + gap } else { 0.0 } - h_duet - h_cur
+        } else {
+            area.top() + if pn { h_prev + gap } else { 0.0 }
+        };
+        let side = if pn { 0.5 } else { 0.0 };
+        let target = |i: usize| -> Pose {
+            if i == idx {
+                Pose { y: top + h_cur * 0.5, scale: 1.0, alpha: 1.0 }
+            } else if Some(i) == duet {
+                Pose { y: top + h_cur + h_duet * 0.5 + gap * 0.3, scale: 0.86, alpha: 0.92 }
+            } else if i < idx {
+                let y = top - gap - h_prev * 0.5;
+                if Some(i) == prev { Pose { y, scale: SUB, alpha: side } } else { Pose { y: y - base * 0.9, scale: SUB * 0.92, alpha: 0.0 } }
+            } else {
+                let y = top + h_cur + h_duet + gap + h_next * 0.5;
+                if i == idx + 1 { Pose { y, scale: SUB, alpha: side } } else { Pose { y: y + base * 0.9, scale: SUB * 0.92, alpha: 0.0 } }
+            }
+        };
+
+        let age = now.duration_since(self.state_at).as_secs_f32();
+        let mut moving = false;
+        let mut draw: Vec<(usize, Pose)> = Vec::with_capacity(5);
+        for i in lo..=hi {
+            let to = target(i);
+            // Every animation starts from where the line currently is, so skips never make it jump.
+            let glide = |delay: f32, dur: f32, ease: fn(f32) -> f32| {
+                let from = self.from.get(&i).copied().unwrap_or(Pose { y: to.y + base * 0.5, alpha: 0.0, ..to });
+                from.lerp(to, ease((age - delay).max(0.0) / dur))
+            };
+            let (pose, dur) = match cfg.anim {
+                Anim::None => (to, 0.0),
+                Anim::Dynamic => (glide(0.0, 0.48, ease_in_out), 0.48),
+                Anim::Apple => {
+                    let d = 0.05 * (i + 1).saturating_sub(idx) as f32;
+                    (glide(d, 0.72, ease_out), 0.72 + d)
+                }
+                Anim::Cobra | Anim::Soft => {
+                    let e = ease_out(age / 0.5);
+                    let (rise, from_scale) = if cfg.anim == Anim::Cobra { (10.0, 0.96) } else { (4.0, 1.0) };
+                    let mut q = Pose { alpha: to.alpha * e, ..to };
+                    if i == idx {
+                        q.y += (1.0 - e) * rise * s;
+                        q.scale *= lerp(from_scale, 1.0, e);
+                    }
+                    (q, 0.5)
+                }
+            };
+            moving |= age < dur;
+            self.poses.insert(i, pose);
+            if pose.alpha > 0.01 {
+                draw.push((i, pose));
+            }
+        }
+
+        self.draw_lyrics_bg(p, cfg, area, op, dt, &draw, &laid, lo);
+
+        // Neighbours first, current line on top.
+        draw.sort_by_key(|(i, _)| (*i == idx) as u8);
+        let mut busy = moving;
+        for (i, pose) in draw {
+            let line = &lines[i];
+            let focus = ((pose.scale - SUB) / (1.0 - SUB)).clamp(0.0, 1.0);
+            let center = Pos2::new(area.center().x, pose.y);
+            let a = op * pose.alpha;
+            if line.is_break() {
+                busy |= i == idx && (self.clock_run || !real);
+                Self::draw_dots(p, cfg, line, center, base * 0.17 * pose.scale, a, if real { t } else { self.wall(now) }, real);
+                continue;
+            }
+            busy |= self.draw_line(p, cfg, line, &laid[i - lo], center, pose.scale, a, focus, t);
+        }
+        if busy {
+            return Some(0.0);
+        }
+        if !self.clock_run || !real {
+            return None;
+        }
+        // Sleep until the next word or line begins.
+        let next_line = lines.get(idx + 1).map(|l| l.start - LEAD);
+        let next_word = lines[idx].tokens.iter().map(|k| k.start).find(|k| *k > t);
+        [next_line, next_word].into_iter().flatten().filter(|n| *n > t).map(|n| n - t).reduce(f64::min)
+    }
+
+    fn wall(&self, now: Instant) -> f64 {
+        now.duration_since(self.track_at).as_secs_f64()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line(&self, p: &Painter, cfg: &Config, line: &Line, laid: &Laid, center: Pos2, scale: f32, a: f32, focus: f32, t: f64) -> bool {
+        let s = cfg.scale;
+        let mut busy = false;
+        let sung_rgb = if cfg.karaoke { mix(cfg.text_color, cfg.active_color, focus) } else { cfg.text_color };
+        for (i, galley, off) in &laid.items {
+            let tok = &line.tokens[*i];
+            let since = (t - tok.start) as f32;
+            let len = ((tok.end - tok.start) as f32).max(0.05);
+            let prog = if cfg.anim == Anim::None { (since >= 0.0) as u8 as f32 } else { (since / len).clamp(0.0, 1.0) };
+
+            // Lift is a pure function of song time: pausing or seeking can never leave a word stuck.
+            let (lift, pop, settle) = match cfg.anim {
+                Anim::Cobra => (3.6, 0.075, 0.62),
+                Anim::Apple | Anim::Dynamic => (2.2, 0.03, 0.72),
+                _ => (0.0, 0.0, 0.3),
+            };
+            let k = if since <= 0.0 || since >= settle {
+                0.0
+            } else if since < settle * 0.32 {
+                smoothstep(since / (settle * 0.32))
+            } else {
+                1.0 - smoothstep((since - settle * 0.32) / (settle * 0.68))
+            } * focus;
+            busy |= since > -0.03 && since < len.max(settle) && focus > 0.5 && self.clock_run;
+
+            let lit = rgba(sung_rgb, a);
+            let dim = rgba(cfg.text_color, a * lerp(1.0, 0.42, focus));
+            let pos = center + *off * scale - Vec2::new(0.0, lift * k * s);
+            let glow_a = (if cfg.text_glow { 0.10 } else { 0.0 } + if cfg.anim == Anim::Apple { 0.05 * k } else { 0.0 }) * prog * focus * a;
+            let fx = TextFx {
+                shadow: cfg.shadow,
+                outline: cfg.text_outline as u8 as f32,
+                glow: (glow_a > 0.004).then(|| rgba(if cfg.karaoke { cfg.active_color } else { cfg.text_color }, glow_a)),
+                defocus: if cfg.dof_blur { (1.0 - focus) * 1.3 } else { 0.0 },
+            };
+            let (g, col) = if prog <= 0.0 {
+                (Arc::clone(galley), dim)
+            } else if prog >= 1.0 {
+                (Arc::clone(galley), lit)
+            } else {
+                (paint::sweep(galley, prog, dim, lit), lit)
+            };
+            paint::text(p, g, pos, scale * (1.0 + pop * k), col, s.max(0.8), fx);
+        }
+        busy
+    }
+
+    /// Instrumental passage: three dots that fill up until the vocals return. Loading: a wave.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dots(p: &Painter, cfg: &Config, line: &Line, c: Pos2, r: f32, a: f32, t: f64, timed: bool) {
+        let start = line.start.max(0.0);
+        let prog = ((t - start) / (line.end - start).max(0.1)).clamp(0.0, 1.0) as f32;
+        let left = if timed { (line.end - t) as f32 } else { 9.0 };
+        let breathe = 1.0 + 0.10 * (t * 2.6).sin() as f32;
+        let out = smoothstep(left / 0.35);
+        for i in 0..3 {
+            let fill = if timed {
+                smoothstep(prog * 3.0 - i as f32)
+            } else {
+                0.5 + 0.5 * (t * 4.4 - i as f64 * 0.9).sin() as f32
+            };
+            let pos = c + Vec2::new((i as f32 - 1.0) * r * 3.4, 0.0);
+            let rad = r * breathe * lerp(0.85, 1.1, fill) * lerp(0.4, 1.0, out);
+            p.circle_filled(pos + Vec2::new(0.0, 1.0), rad + 0.6, rgba([0; 3], 0.4 * cfg.shadow * a * out));
+            p.circle_filled(pos, rad, rgba(cfg.text_color, a * out * lerp(0.35, 1.0, fill)));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lyrics_bg(&mut self, p: &Painter, cfg: &Config, area: Rect, op: f32, dt: f32, draw: &[(usize, Pose)], laid: &[Laid], lo: usize) {
+        if !cfg.lyrics_bg {
+            self.bg_rect = None;
+            return;
+        }
+        let glass = |alpha: f32| Glass {
+            back: self.plate.as_ref(),
+            tint: cfg.bg_color,
+            tint_a: cfg.lyrics_bg_opacity,
+            outline: cfg.show_outline.then_some(cfg.outline_color),
+            sheen: cfg.glass,
+            alpha: op * alpha,
+        };
+        let line_rect = |i: usize, q: &Pose, pad: Vec2| {
+            let size = laid[i - lo].size * q.scale + pad;
+            Rect::from_center_size(Pos2::new(area.center().x, q.y), Vec2::new(size.x.min(area.width()), size.y))
+        };
+        if cfg.lyrics_bg_mode == BgMode::Capsule {
+            let mut all: Option<Rect> = None;
+            for (i, q) in draw {
+                let r = line_rect(*i, q, Vec2::new(28.0, 8.0));
+                let row = laid[i - lo].size.y * q.scale + 8.0;
+                paint::glass_rect(p, r, (row * 0.5).min(18.0), &glass((q.alpha / 0.5).min(1.0)));
+                all = Some(all.map_or(r, |a| a.union(r)));
+            }
+            self.bg_rect = all;
+            return;
+        }
+        let feather = cfg.lyrics_bg_mode == BgMode::Feather;
+        let pad = if feather { Vec2::new(84.0, 44.0) } else { Vec2::new(40.0, 22.0) };
+        let Some(want) = draw.iter().filter(|(_, q)| q.alpha > 0.3).map(|(i, q)| line_rect(*i, q, pad)).reduce(|a, b| a.union(b)) else {
+            self.bg_rect = None;
+            return;
+        };
+        // Follow the text with a soft delay instead of snapping to every new line width.
+        let k = 1.0 - (-dt * 11.0).exp();
+        let r = self.bg_rect.map_or(want, |c| Rect::from_min_max(c.min + (want.min - c.min) * k, c.max + (want.max - c.max) * k));
+        if feather {
+            paint::feather_rect(p, r, &glass(1.0));
+        } else {
+            paint::glass_rect(p, r, 16.0, &glass(1.0));
+        }
+        self.bg_rect = Some(r);
+    }
+
+    fn button(ui: &Ui, r: Rect, id: &str, hint: &str) -> (bool, f32, f32) {
+        let resp = ui.interact(r, ui.id().with(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+        let d = ui.ctx().animate_bool_with_time(resp.id.with("d"), resp.is_pointer_button_down_on(), 0.08);
+        (resp.on_hover_text(hint).clicked(), h, d)
+    }
+
+    fn one_line(p: &Painter, s: &str, font: egui::FontId, max_w: f32) -> Arc<Galley> {
+        let mut job = LayoutJob::single_section(s.to_owned(), TextFormat::simple(font, Color32::PLACEHOLDER));
+        job.wrap = TextWrapping::truncate_at_width(max_w);
+        p.layout_job(job)
+    }
+
+    /// Returns true while something in the bar is animating.
+    fn draw_bar(&mut self, ui: &Ui, p: &Painter, f: &Feed, bar: Rect, now: Instant, op: f32, dt: f32) -> bool {
+        let cfg = &f.cfg;
+        let mut busy = false;
+        let fg = |a: f32| rgba(cfg.text_color, a * op);
+        if cfg.show_bg {
+            paint::glass_rect(
+                p,
+                bar,
+                cfg.bar_radius,
+                &Glass {
+                    back: self.plate.as_ref(),
+                    tint: cfg.bg_color,
+                    tint_a: cfg.bg_opacity,
+                    outline: cfg.show_outline.then_some(cfg.outline_color),
+                    sheen: cfg.glass,
+                    alpha: op,
+                },
+            );
+        }
+
+        // Cover, cross-fading between songs.
+        let cov = Rect::from_min_size(bar.min + Vec2::splat(7.0), Vec2::splat(40.0));
+        let round = Rounding::same((cfg.bar_radius - 6.0).clamp(4.0, 12.0));
+        let fade = smoothstep(now.duration_since(self.cover_at).as_secs_f32() / 0.4);
+        busy |= fade < 1.0;
+        let image = |tex: &TextureHandle, a: f32| {
+            let mut s = RectShape::filled(cov, round, rgba([255; 3], a * op));
+            s.fill_texture_id = tex.id();
+            s.uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            p.add(s);
+        };
+        if self.cover.is_none() {
+            p.rect_filled(cov, round, fg(0.09));
+            paint::icon(p, Icon::Note, cov.center(), 1.0, fg(0.72));
+        }
+        if let Some(t) = self.old_cover.as_ref().filter(|_| fade < 1.0) {
+            image(t, 1.0 - fade);
+        }
+        if let Some(t) = &self.cover {
+            image(t, fade);
+        }
+        p.rect_stroke(cov, round, Stroke::new(1.0_f32, rgba([255; 3], 0.13 * op)));
+
+        // Buttons.
+        let at = |dx: f32, s: f32| Rect::from_center_size(Pos2::new(bar.right() - dx, bar.center().y), Vec2::splat(s));
+        let playing = self.optimistic.map_or(f.playing, |o| o.0);
+        let play_icon = if playing { Icon::Pause } else { Icon::Play };
+        let mut clicked = None;
+        for (id, hint, icon, r) in [
+            ("prev", "Sebelumnya", Icon::Prev, at(136.0, 26.0)),
+            ("play", "Play / Pause", play_icon, at(106.0, 29.0)),
+            ("next", "Selanjutnya", Icon::Next, at(76.0, 26.0)),
+            ("studio", "Buka Cobra Studio", Icon::Studio, at(47.0, 26.0)),
+            ("close", "Tutup overlay", Icon::Close, at(20.0, 26.0)),
+        ] {
+            let (hit, h, d) = Self::button(ui, r, id, hint);
+            let k = 1.0 + 0.07 * h - 0.12 * d;
+            if id == "play" {
+                p.circle_filled(r.center(), 13.5 * k, fg(0.94));
+                let lum = cfg.text_color.iter().map(|c| *c as u32).sum::<u32>() / 3;
+                paint::icon(p, icon, r.center(), k, rgba(if lum > 128 { [16, 17, 22] } else { [250; 3] }, op));
+            } else {
+                p.circle_filled(r.center(), 12.5 * k, fg(0.15 * h));
+                paint::icon(p, icon, r.center(), k, fg(0.84 + 0.16 * h));
+            }
+            if hit {
+                clicked = Some(id);
+            }
+        }
+        match clicked {
+            Some("play") => {
+                self.optimistic = Some((!playing, now));
+                send("/api/control?cmd=playpause", &self.poke);
+            }
+            Some("close") => self.closing = true,
+            Some("studio") => send("/api/open-studio", &self.poke),
+            Some(cmd) => send(&format!("/api/control?cmd={cmd}"), &self.poke),
+            None => {}
+        }
+
+        // Spectrum.
+        let mut right = bar.right() - 136.0 - 18.0;
+        if cfg.show_spectrum {
+            let n = cfg.spectrum_bars;
+            let left = right - (n as f32 * 5.6 - 2.6);
+            let want = *self.sh.spectrum.lock().unwrap();
+            for i in 0..n {
+                // Fast attack, slow release, independent of the frame rate.
+                let tau = if want[i] > self.levels[i] { 0.022 } else { 0.085 };
+                self.levels[i] += (want[i] - self.levels[i]) * (1.0 - (-dt / tau).exp());
+                busy |= self.levels[i] > 0.01 || want[i] > 0.01;
+                let h = 3.5 + 20.5 * self.levels[i];
+                let x = left + i as f32 * 5.6;
+                let y = if cfg.spectrum_from_bottom { bar.center().y + 12.0 - h } else { bar.center().y - h * 0.5 };
+                p.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(3.0, h)), Rounding::same(1.5), rgba(cfg.spectrum_color, 0.92 * op));
+            }
+            right = left - 8.0;
+        }
+
+        // Title and artist. Long titles scroll by twice after a song change, and while hovered.
+        let left = cov.right() + 10.0;
+        let max_w = (right - left).max(40.0);
+        let age = now.duration_since(self.track_at).as_secs_f32();
+        let intro = smoothstep(age / 0.35);
+        busy |= intro < 1.0;
+        let (title, artist) = if f.active && !f.title.is_empty() {
+            (f.title.as_str(), f.artist.as_str())
+        } else {
+            ("Cobra Audio", "Seret bar untuk memindah")
+        };
+        let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(left, bar.top()), Pos2::new(left + max_w, bar.bottom())));
+        let slide = Vec2::new((1.0 - intro) * 8.0, 0.0);
+        let font = paint::bold(13.0);
+        let full = p.layout_no_wrap(title.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        let col = fg(0.96 * intro);
+        let y = bar.top() + 10.0;
+        let travel = full.size().x + 36.0;
+        let cycle = 2.2 + travel / 34.0;
+        if full.size().x > max_w && (age < cycle * 2.0 || self.sh.hover_bar.load(Relaxed)) {
+            let x = left - ((age % cycle) - 2.2).max(0.0) * 34.0;
+            clip.galley(Pos2::new(x, y) + slide, Arc::clone(&full), col);
+            clip.galley(Pos2::new(x + travel, y) + slide, full, col);
+            busy = true;
+        } else {
+            clip.galley(Pos2::new(left, y) + slide, Self::one_line(p, title, font, max_w), col);
+        }
+        clip.galley(
+            Pos2::new(left, bar.top() + 28.0) + slide * 1.6,
+            Self::one_line(p, artist, paint::regular(11.0), max_w),
+            fg(0.64 * intro),
+        );
+
+        // Bottom edge: song progress, or a travelling segment while loading.
+        let inset = (cfg.bar_radius * 0.75).max(10.0);
+        let track = Rect::from_min_max(Pos2::new(bar.left() + inset, bar.bottom() - 3.0), Pos2::new(bar.right() - inset, bar.bottom() - 1.0));
+        if f.loading {
+            let u = ease_in_out(((age * 0.9) % 2.0 - 1.0).abs());
+            let w = track.width() * 0.26;
+            let r = Rect::from_min_size(Pos2::new(track.left() + (track.width() - w) * u, track.top()), Vec2::new(w, 2.0));
+            p.rect_filled(r, Rounding::same(1.0), rgba(cfg.active_color, 0.9 * op));
+            busy = true;
+        } else if cfg.show_progress && f.duration > 1.0 {
+            let done = (self.clock(now) / f.duration).clamp(0.0, 1.0) as f32;
+            p.rect_filled(track, Rounding::same(1.0), fg(0.12));
+            let r = Rect::from_min_size(track.min, Vec2::new(track.width() * done, 2.0));
+            p.rect_filled(r, Rounding::same(1.0), fg(0.72));
+        }
+        busy
     }
 }
 
-impl eframe::App for LyricsOverlayApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+impl eframe::App for App {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let is_hidden = self.hidden_by_hotkey.load(Ordering::Relaxed);
-        if is_hidden != self.last_hidden_state {
-            self.last_hidden_state = is_hidden;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!is_hidden));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(
-                is_hidden || self.last_click_through,
-            ));
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        let sh = Arc::clone(&self.sh);
+        if sh.hwnd.load(Relaxed) == 0 {
+            sh.hwnd.store(win::find_window(TITLE), Relaxed);
         }
-        if is_hidden {
+        let hwnd = sh.hwnd.load(Relaxed);
+        let f = sh.feed.lock().unwrap().clone();
+        let cfg = &f.cfg;
+
+        // Show / hide / close, always faded.
+        let hide = sh.hidden.load(Relaxed) || self.closing;
+        self.shown |= !hide;
+        let mut busy = f.seq > 0 && approach(&mut self.vis, !hide as u8 as f32, dt / 0.18);
+        if hide && self.vis <= 0.0 {
+            if self.closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.shown {
+                self.shown = false;
+                self.backdrop.request(None);
+                win::show(hwnd, false);
+            }
             return;
         }
 
-        let feed = self.state.lock().unwrap().clone();
-        let now = Instant::now();
+        // Song changes.
+        let track = format!("{}\n{}", f.title, f.artist);
+        let new_track = track != self.track;
+        if new_track {
+            self.track = track;
+            self.track_at = now;
+            self.bar_until = now + Duration::from_secs(5);
+        }
+        self.sync_clock(&f, now, new_track);
+        self.pick_lines(&f, now);
+        if let Some(c) = sh.cover.lock().unwrap().take() {
+            self.old_cover = self.cover.take();
+            self.cover_at = now;
+            if !c.is_empty() {
+                let img = ColorImage::from_rgba_unmultiplied([96, 96], &c);
+                self.cover = Some(ctx.load_texture("cover", img, TextureOptions::LINEAR));
+            }
+        }
+        if let Some((want, at)) = self.optimistic {
+            if want == f.playing || now.duration_since(at) > Duration::from_millis(1500) {
+                self.optimistic = None;
+            }
+        }
+        if new_track || self.lines_key.1 == 0 {
+            let mut need = self.scripts;
+            need.scan(&self.track);
+            // Cheap: stops mattering once the fonts are in.
+            self.lines.iter().flat_map(|l| &l.tokens).for_each(|t| need.scan(&t.text));
+            if need != self.scripts {
+                self.scripts = need;
+                paint::install_fonts(ctx, need);
+                ctx.request_repaint();
+            }
+        }
 
-        // Track line enter animation (0.48s lineRiseIn / 0.56s dynamic ease-in-out)
-        if feed.curr != self.last_curr_text {
-            self.prev_outgoing_text = self.last_prev_text.clone();
-            self.last_prev_text = feed.prev.clone();
-            self.last_curr_text = feed.curr.clone();
-            self.line_enter_at = now;
-            self.word_anims = feed
-                .words
-                .iter()
-                .map(|w| WordAnim {
-                    state: w.state,
-                    changed_at: now,
-                })
-                .collect();
-        } else if self.word_anims.len() != feed.words.len() {
-            self.word_anims = feed
-                .words
-                .iter()
-                .map(|w| WordAnim {
-                    state: w.state,
-                    changed_at: now,
-                })
-                .collect();
-        } else {
-            for (i, w) in feed.words.iter().enumerate() {
-                if self.word_anims[i].state != w.state {
-                    self.word_anims[i].state = w.state;
-                    self.word_anims[i].changed_at = now;
+        self.place(ctx, cfg);
+        let ppp = ctx.pixels_per_point();
+        if let Some(o) = self.backdrop.take() {
+            let img = ColorImage::from_rgba_unmultiplied([o.w, o.h], &o.rgba);
+            let area = Rect::from_min_max(
+                Pos2::new(o.area.left as f32, o.area.top as f32) / ppp,
+                Pos2::new(o.area.right as f32, o.area.bottom as f32) / ppp,
+            );
+            match &mut self.plate {
+                Some(b) => {
+                    b.tex.set(img, TextureOptions::LINEAR);
+                    b.area = area;
+                }
+                None => {
+                    let tex = ctx.load_texture("backdrop", img, TextureOptions::LINEAR);
+                    self.plate = Some(paint::Backplate { tex, area });
                 }
             }
         }
 
-        // Determine if any animation is still running for 60fps vs idle efficiency
-        let mut anim_running = now.duration_since(self.line_enter_at).as_secs_f32() < 0.62;
-        if !anim_running {
-            for wa in &self.word_anims {
-                if now.duration_since(wa.changed_at).as_secs_f32() < 0.72 {
-                    anim_running = true;
-                    break;
-                }
-            }
-        }
-        if let Some((opt_val, at)) = self.optimistic_playing {
-            if opt_val == feed.playing || at.elapsed() > Duration::from_millis(1200) {
-                self.optimistic_playing = None;
-            }
-        }
-        let effective_playing = self
-            .optimistic_playing
-            .map(|(v, _)| v)
-            .unwrap_or(feed.playing);
-
-        let mut spec_active = false;
-        if feed.show_controls && feed.show_spectrum {
-            let targets = *self.bass_targets.lock().unwrap();
-            for i in 0..12 {
-                let t = targets[i];
-                let rate = if t > self.bass_levels[i] { 0.52 } else { 0.22 };
-                self.bass_levels[i] += (t - self.bass_levels[i]) * rate;
-                if self.bass_levels[i] > 0.008 || t > 0.008 {
-                    spec_active = true;
-                }
-            }
-        } else {
-            for i in 0..12 {
-                self.bass_levels[i] *= 0.80;
-            }
-        }
-
-        if anim_running || feed.loading {
-            ctx.request_repaint();
-        } else if spec_active {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-
-        // Update album cover texture if a new 96x96 RGBA thumbnail arrived
-        if let Some((ver, mut bytes)) = self.cover_rgba.lock().unwrap().take() {
-            if bytes.len() == 96 * 96 * 4 {
-                apply_rounded_mask_96(&mut bytes, 18.0);
-                let img = ColorImage::from_rgba_unmultiplied([96, 96], &bytes);
-                self.cover_tex = Some(ctx.load_texture(
-                    "overlay_cover",
-                    img,
-                    TextureOptions::LINEAR,
-                ));
-                self.loaded_cover_ver = ver;
-            }
-        }
-        if feed.cover_version == 0 && self.loaded_cover_ver != 0 {
-            self.cover_tex = None;
-            self.loaded_cover_ver = 0;
-        }
-
-        if feed.reset_pos_token != self.last_reset_token {
-            self.last_reset_token = feed.reset_pos_token;
-            self.user_moved = false;
-        }
-
-        let mon_size = ctx
-            .input(|i| i.viewport().monitor_size)
-            .unwrap_or(Vec2::new(1920.0, 1080.0));
-        let min_content_w = if feed.show_controls {
-            feed.bar_width + 24.0
-        } else {
-            (420.0 * feed.scale.clamp(0.85, 1.25)).max(360.0)
-        };
-        let win_w = min_content_w.min(mon_size.x - 32.0).max(340.0);
-        let est_curr_chars = feed.curr.chars().count() as f32;
-        let est_chars_per_line = ((win_w - 36.0) / (11.5 * feed.scale)).max(16.0);
-        let est_extra_lines = ((est_curr_chars / est_chars_per_line).ceil() - 1.0).clamp(0.0, 2.0)
-            + if !feed.curr2.is_empty() { 1.0 } else { 0.0 };
-        let extra_h = est_extra_lines * (26.0 * feed.scale);
-        let pn_h = if feed.show_prev_next { 44.0 } else { 0.0 };
-        let ad_h = if feed.ad_skippable { 34.0 } else { 0.0 };
-        let win_h = if feed.show_controls {
-            (132.0 + pn_h + ad_h + 28.0 * feed.scale + extra_h).clamp(156.0, 360.0)
-        } else {
-            (72.0 + pn_h + ad_h + 28.0 * feed.scale + extra_h).clamp(108.0, 290.0)
-        };
-        let target_win_size = Vec2::new(win_w, win_h);
-
-        if (!self.user_moved && self.last_mon_size != mon_size) || self.last_pos_mode != feed.pos {
-            self.last_pos_mode = feed.pos.clone();
-            self.last_mon_size = mon_size;
-            self.last_win_size = target_win_size;
-            let x = (mon_size.x - win_w) * 0.5;
-            let y = match feed.pos.as_str() {
-                "bottom" => (mon_size.y - win_h - 36.0).max(16.0),
-                "center" => (mon_size.y - win_h) * 0.5,
-                _ => 18.0,
+        let mut next: Option<f64> = None;
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            let rect = ui.max_rect();
+            let p = ui.painter().clone();
+            let bottom = cfg.pos == "bottom";
+            let op = cfg.opacity * smoothstep(self.vis);
+            let mut hit = Hit::default();
+            let px = |r: Rect| RectI {
+                left: (r.left() * ppp) as i32,
+                top: (r.top() * ppp) as i32,
+                right: (r.right() * ppp).ceil() as i32,
+                bottom: (r.bottom() * ppp).ceil() as i32,
             };
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_win_size));
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(x, y)));
-        } else if (self.last_win_size - target_win_size).length_sq() > 4.0 {
-            self.last_win_size = target_win_size;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_win_size));
-        }
+            let mut used: Option<Rect> = None;
+            let mut blur_area: Option<Rect> = None;
+            let add = |acc: &mut Option<Rect>, r: Rect| *acc = Some(acc.map_or(r, |a| a.union(r)));
 
-        if self.last_click_through != feed.click_through {
-            self.last_click_through = feed.click_through;
-            if feed.click_through {
-                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+            // Layout runs top-down, or bottom-up when the overlay sits at the bottom of the screen.
+            let mut area = rect.shrink2(Vec2::new(4.0, 8.0));
+            if cfg.show_controls {
+                let w = cfg.bar_width.min(rect.width() - 16.0);
+                let cy = if bottom { rect.bottom() - 8.0 - BAR_H * 0.5 } else { rect.top() + 6.0 + BAR_H * 0.5 };
+                let bar = Rect::from_center_size(Pos2::new(rect.center().x, cy), Vec2::new(w, BAR_H));
+                let awake = !cfg.auto_hide_bar || !f.playing || now < self.bar_until || sh.hover_bar.load(Relaxed) || sh.move_mode.load(Relaxed);
+                if cfg.auto_hide_bar && sh.hover_bar.load(Relaxed) {
+                    self.bar_until = self.bar_until.max(now + Duration::from_millis(900));
+                }
+                busy |= approach(&mut self.bar_vis, awake as u8 as f32, dt / if awake { 0.16 } else { 0.35 });
+                if awake && cfg.auto_hide_bar && self.bar_until > now {
+                    next = Some(self.bar_until.duration_since(now).as_secs_f64() + 0.01);
+                }
+                if self.bar_vis > 0.01 {
+                    let v = smoothstep(self.bar_vis);
+                    let shift = (1.0 - v) * if bottom { 8.0 } else { -8.0 };
+                    let bar = bar.translate(Vec2::new(0.0, shift));
+                    busy |= self.draw_bar(ui, &p, &f, bar, now, op * v, dt);
+                    if cfg.show_bg && cfg.real_blur {
+                        add(&mut blur_area, bar);
+                    }
+                    if self.bar_vis > 0.5 {
+                        hit.solid.push(px(bar));
+                        let grip = Rect::from_min_max(bar.min, Pos2::new(bar.right() - 152.0, bar.max.y));
+                        hit.drag = Some(px(grip));
+                        ui.interact(grip, ui.id().with("grip"), Sense::hover()).on_hover_cursor(CursorIcon::Grab);
+                        add(&mut used, bar);
+                    }
+                }
+                hit.bar = Some(px(bar));
+                if bottom {
+                    area.max.y = bar.top() - 12.0;
+                } else {
+                    area.min.y = bar.bottom() + 12.0;
+                }
             }
-        }
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().inner_margin(0.0).fill(Color32::TRANSPARENT))
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                let painter = ui.painter();
-                let cx = rect.center().x;
-                let scale = feed.scale;
-                let op = feed.opacity;
-
-                let mut lyr_top_anchor = rect.top() + 18.0;
-                let mut cur_bar_hit: Option<Rect> = None;
-                let mut cur_ad_hit: Option<Rect> = None;
-
-                // 1. Draggable & Clickable Control Center Pill
-                if feed.show_controls {
-                    let bar_w = feed.bar_width.clamp(320.0, 760.0).min(rect.width() - 16.0);
-                    let bar_h = 54.0_f32;
-                    let bar_rect = Rect::from_center_size(
-                        Pos2::new(cx, rect.top() + 33.0),
-                        Vec2::new(bar_w, bar_h),
-                    );
-                    cur_bar_hit = Some(bar_rect);
-                    lyr_top_anchor = bar_rect.bottom() + 14.0;
-
-                    let bar_rad = Rounding::same(feed.bar_radius.clamp(4.0, 28.0));
-                    if feed.show_bg && feed.glass_effect {
-                        // Subtle outer ambient shadow
-                        painter.rect_filled(
-                            bar_rect.expand(1.5).translate(Vec2::new(0.0, 2.0)),
-                            bar_rad,
-                            Color32::from_rgba_unmultiplied(0, 0, 0, (48.0 * op) as u8),
-                        );
-                    }
-
-                    let bg_fill = if feed.show_bg {
-                        let a = (255.0 * feed.bg_opacity * op).round().clamp(0.0, 255.0) as u8;
-                        Color32::from_rgba_unmultiplied(
-                            feed.bg_color[0],
-                            feed.bg_color[1],
-                            feed.bg_color[2],
-                            a,
-                        )
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let outline_stroke = if feed.show_outline {
-                        let a = if feed.glass_effect {
-                            (68.0 * op).round().clamp(0.0, 255.0) as u8
-                        } else {
-                            (48.0 * op).round().clamp(0.0, 255.0) as u8
-                        };
-                        Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(
-                                feed.outline_color[0],
-                                feed.outline_color[1],
-                                feed.outline_color[2],
-                                a,
-                            ),
-                        )
-                    } else {
-                        Stroke::NONE
-                    };
-
-                    // Real Backdrop Blur: capture live screen pixels behind bar_rect (excluding overlay itself)
-                    let bar_blur_interval = Duration::from_millis(if effective_playing || anim_running || spec_active {
-                        45
-                    } else {
-                        180
-                    });
-                    if feed.show_bg && feed.real_blur {
-                        if self.overlay_hwnd == 0 {
-                            self.overlay_hwnd = backdrop_blur::find_overlay_hwnd();
-                        }
-                        if self.overlay_hwnd != 0 && !self.capture_excluded {
-                            self.capture_excluded =
-                                backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, true);
-                        }
-                        if !anim_running
-                            && self.capture_excluded
-                            && self.last_backdrop_at.elapsed() >= bar_blur_interval
-                        {
-                            self.last_backdrop_at = now;
-                            let ppp = ctx.pixels_per_point();
-                            let rel_l = (bar_rect.left() * ppp).round() as i32;
-                            let rel_t = (bar_rect.top() * ppp).round() as i32;
-                            let phys_w = (bar_rect.width() * ppp).round() as i32;
-                            let phys_h = (bar_rect.height() * ppp).round() as i32;
-                            if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_bar(
-                                self.overlay_hwnd,
-                                rel_l,
-                                rel_t,
-                                phys_w,
-                                phys_h,
-                                feed.blur_radius,
-                                feed.bar_radius * ppp,
-                            ) {
-                                let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                if let Some(tex) = &mut self.backdrop_tex {
-                                    tex.set(img, TextureOptions::LINEAR);
-                                } else {
-                                    self.backdrop_tex = Some(ctx.load_texture(
-                                        "overlay_real_backdrop",
-                                        img,
-                                        TextureOptions::LINEAR,
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some(tex) = &self.backdrop_tex {
-                            painter.image(
-                                tex.id(),
-                                bar_rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    (255.0 * op).round().clamp(0.0, 255.0) as u8,
-                                ),
-                            );
-                        }
-                        ctx.request_repaint_after(bar_blur_interval);
-                    } else {
-                        if self.backdrop_tex.is_some() {
-                            self.backdrop_tex = None;
-                        }
-                        if !feed.lyrics_bg && self.capture_excluded && self.overlay_hwnd != 0 {
-                            backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, false);
-                            self.capture_excluded = false;
-                        }
-                    }
-
-                    painter.rect(bar_rect, bar_rad, bg_fill, outline_stroke);
-
-                    // Sleek animated loading bar along bottom edge of control pill during track/lyrics load
-                    if feed.loading {
-                        let t = ctx.input(|i| i.time) as f32;
-                        let prog = (t * 1.45) % 1.0;
-                        let track_left = bar_rect.left() + 14.0;
-                        let track_right = bar_rect.right() - 14.0;
-                        let track_w = (track_right - track_left).max(40.0);
-                        let seg_w = (track_w * 0.28).max(36.0);
-                        let seg_x = track_left + (track_w - seg_w) * (0.5 - 0.5 * (prog * std::f32::consts::TAU).cos());
-                        let load_rect = Rect::from_min_size(
-                            Pos2::new(seg_x, bar_rect.bottom() - 2.5),
-                            Vec2::new(seg_w, 2.0),
-                        );
-                        painter.rect_filled(
-                            load_rect,
-                            Rounding::same(1.0),
-                            Color32::from_rgba_unmultiplied(
-                                feed.active_color[0],
-                                feed.active_color[1],
-                                feed.active_color[2],
-                                (225.0 * op) as u8,
-                            ),
-                        );
-                    }
-
-                    // Album cover thumbnail
-                    let cov_rect = Rect::from_min_size(
-                        Pos2::new(bar_rect.left() + 8.0, bar_rect.top() + 7.0),
-                        Vec2::splat(40.0),
-                    );
-                    if let Some(tex) = &self.cover_tex {
-                        painter.image(
-                            tex.id(),
-                            cov_rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * op) as u8),
-                        );
-                        painter.rect_stroke(
-                            cov_rect,
-                            Rounding::same(8.0),
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, (36.0 * op) as u8),
-                            ),
-                        );
-                    } else {
-                        painter.rect_filled(
-                            cov_rect,
-                            Rounding::same(8.5),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                        );
-                        draw_icon_note(
-                            painter,
-                            cov_rect.center(),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (185.0 * op) as u8),
-                        );
-                    }
-
-                    // Track title & artist (dynamically fitted to custom bar_w & spectrum)
-                    let text_left = cov_rect.right() + 10.0;
-                    let nb_vis = feed.spectrum_bars.clamp(3, 12);
-                    let spec_reserve = if feed.show_spectrum {
-                        (nb_vis as f32) * 5.8 + 10.0
-                    } else {
-                        0.0
-                    };
-                    let max_title_chars = ((bar_w - 208.0 - spec_reserve).max(60.0) / 7.2).round() as usize;
-                    let max_artist_chars = ((bar_w - 208.0 - spec_reserve).max(60.0) / 6.2).round() as usize;
-                    let title_str = if feed.active && !feed.title.is_empty() {
-                        truncate_str(&feed.title, max_title_chars.clamp(10, 64))
-                    } else {
-                        "Cobra Audio".to_string()
-                    };
-                    let artist_str = if feed.active && !feed.artist.is_empty() {
-                        truncate_str(&feed.artist, max_artist_chars.clamp(12, 72))
-                    } else {
-                        "Geser bar untuk pindah • Alt+O".to_string()
-                    };
-
-                    painter.text(
-                        Pos2::new(text_left, bar_rect.top() + 11.0),
-                        Align2::LEFT_TOP,
-                        title_str,
-                        bold_font(13.0),
-                        Color32::from_rgba_unmultiplied(
-                            feed.text_color[0],
-                            feed.text_color[1],
-                            feed.text_color[2],
-                            (245.0 * op) as u8,
-                        ),
-                    );
-                    painter.text(
-                        Pos2::new(text_left, bar_rect.top() + 29.0),
-                        Align2::LEFT_TOP,
-                        artist_str,
-                        reg_font(11.0),
-                        Color32::from_rgba_unmultiplied(
-                            feed.text_color[0],
-                            feed.text_color[1],
-                            feed.text_color[2],
-                            (165.0 * op) as u8,
-                        ),
-                    );
-
-                    // Transport & action buttons on right side (crisp vector icons)
-                    let btn_y = bar_rect.center().y;
-                    let close_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 20.0, btn_y), Vec2::splat(24.0));
-                    let studio_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 47.0, btn_y), Vec2::splat(24.0));
-                    let next_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 76.0, btn_y), Vec2::splat(24.0));
-                    let play_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 106.0, btn_y), Vec2::splat(28.0));
-                    let prev_rect = Rect::from_center_size(Pos2::new(bar_rect.right() - 136.0, btn_y), Vec2::splat(24.0));
-
-                    // Configurable 3-12 Bar Bass-to-High-Voice Spectrum (right before Prev button)
-                    if feed.show_spectrum {
-                        let nb = feed.spectrum_bars.clamp(3, 12);
-                        let spec_right = prev_rect.left() - 10.0;
-                        let bar_w_px = 3.0_f32;
-                        let bar_gap = 2.6_f32;
-                        let total_spec_w = (nb as f32) * bar_w_px + ((nb - 1) as f32) * bar_gap;
-                        let spec_left = spec_right - total_spec_w;
-                        let max_h = 24.0_f32;
-                        let min_h = 3.5_f32;
-                        let spec_col = Color32::from_rgba_unmultiplied(
-                            feed.spectrum_color[0],
-                            feed.spectrum_color[1],
-                            feed.spectrum_color[2],
-                            (235.0 * op) as u8,
-                        );
-                        for i in 0..nb {
-                            let lvl = self.bass_levels[i].clamp(0.0, 1.0);
-                            let h = min_h + (max_h - min_h) * lvl;
-                            let bx = spec_left + i as f32 * (bar_w_px + bar_gap);
-                            let r = if feed.spectrum_style == "bars" {
-                                let bottom = btn_y + max_h * 0.5;
-                                Rect::from_min_max(
-                                    Pos2::new(bx, bottom - h),
-                                    Pos2::new(bx + bar_w_px, bottom),
-                                )
-                            } else {
-                                Rect::from_center_size(
-                                    Pos2::new(bx + bar_w_px * 0.5, btn_y),
-                                    Vec2::new(bar_w_px, h),
-                                )
-                            };
-                            painter.rect_filled(r, Rounding::same(1.5), spec_col);
-                        }
-                    }
-
-                    let draw_vec_btn = |r: Rect,
-                                        filled: bool,
-                                        id_str: &str,
-                                        hint: &str,
-                                        draw_fn: &dyn Fn(&egui::Painter, Pos2, Color32)|
-                     -> bool {
-                        let resp = ui
-                            .interact(r, ui.id().with(id_str), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(hint);
-                        if filled {
-                            let bg = if resp.hovered() {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 255)
-                            } else {
-                                Color32::from_rgba_unmultiplied(244, 246, 252, (242.0 * op) as u8)
-                            };
-                            painter.circle_filled(r.center(), 13.5, bg);
-                            draw_fn(painter, r.center(), Color32::from_rgb(16, 17, 22));
-                        } else {
-                            if resp.hovered() {
-                                painter.circle_filled(
-                                    r.center(),
-                                    12.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                                );
-                            }
-                            let icon_col = Color32::from_rgba_unmultiplied(
-                                feed.text_color[0],
-                                feed.text_color[1],
-                                feed.text_color[2],
-                                if resp.hovered() { 255 } else { (222.0 * op) as u8 },
-                            );
-                            draw_fn(painter, r.center(), icon_col);
-                        }
-                        resp.clicked()
-                    };
-
-                    if draw_vec_btn(prev_rect, false, "btn_prev", "Sebelumnya", &draw_icon_prev) {
-                        send_media_cmd("prev");
-                    }
-                    let play_icon_fn: &dyn Fn(&egui::Painter, Pos2, Color32) = if effective_playing {
-                        &draw_icon_pause
-                    } else {
-                        &draw_icon_play
-                    };
-                    if draw_vec_btn(play_rect, true, "btn_play", "Play / Pause", play_icon_fn) {
-                        self.optimistic_playing = Some((!effective_playing, now));
-                        send_media_cmd("playpause");
-                    }
-                    if draw_vec_btn(next_rect, false, "btn_next", "Selanjutnya", &draw_icon_next) {
-                        send_media_cmd("next");
-                    }
-                    if draw_vec_btn(studio_rect, false, "btn_studio", "Buka Konsol Cobra", &draw_icon_studio) {
-                        send_bridge_get("/api/open-studio".to_string());
-                    }
-                    if draw_vec_btn(close_rect, false, "btn_close", "Tutup Overlay", &draw_icon_close) {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-
-                    // Drag zone = left/middle of Control Center (starts drag ONCE on drag_started!)
-                    let drag_rect = Rect::from_min_max(
-                        bar_rect.min,
-                        Pos2::new(prev_rect.left() - 6.0, bar_rect.max.y),
-                    );
-                    let drag_resp = ui
-                        .interact(drag_rect, ui.id().with("drag_bar"), Sense::click_and_drag())
-                        .on_hover_cursor(CursorIcon::Grab);
-                    if drag_resp.drag_started() {
-                        self.user_moved = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                } else {
-                    // When control bar is hidden, allow dragging from the lyrics area when not click-through
-                    let drag_resp = ui
-                        .interact(rect, ui.id().with("drag_lyrics"), Sense::click_and_drag())
-                        .on_hover_cursor(CursorIcon::Grab);
-                    if drag_resp.drag_started() {
-                        self.user_moved = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
+            // Skip-ad pill pushes the lyrics aside smoothly.
+            busy |= approach(&mut self.ad_vis, f.ad_skippable as u8 as f32, dt / 0.22);
+            if self.ad_vis > 0.0 {
+                let v = smoothstep(self.ad_vis);
+                let y = if bottom { area.bottom() - 14.0 } else { area.top() + 14.0 };
+                let r = Rect::from_center_size(Pos2::new(rect.center().x, y), Vec2::new(128.0, 28.0));
+                let (click, h, d) = Self::button(ui, r, "skip_ad", "Lewati iklan YouTube");
+                let fill = mix([20, 22, 28], cfg.active_color, h);
+                p.rect_filled(r.expand(h - d * 1.5), Rounding::same(15.0), rgba(fill, 0.9 * op * v));
+                p.rect_stroke(r.expand(h - d * 1.5), Rounding::same(15.0), Stroke::new(1.0_f32, rgba(cfg.active_color, 0.75 * op * v)));
+                let g = p.layout_no_wrap("Lewati Iklan  »".into(), paint::bold(12.0), Color32::PLACEHOLDER);
+                paint::text(&p, g, r.center(), 1.0, rgba(mix([255; 3], [15, 16, 20], h), op * v), 1.0, TextFx::default());
+                if click {
+                    send("/api/control?cmd=skip_ad", &self.poke);
                 }
-
-                // 2. App-Matched Animated Lyrics (Dynamic Flow / Cinema Smooth Slide / Cobra Bounce / Soft Fade / Static)
-                let line_elapsed = now.duration_since(self.line_enter_at).as_secs_f32();
-                let is_dynamic = feed.anim_style == "dynamic";
-                let dynamic_e = if is_dynamic {
-                    ease_in_out_cubic((line_elapsed / 0.48).min(1.0))
+                hit.solid.push(px(r));
+                add(&mut used, r);
+                if bottom {
+                    area.max.y -= 34.0 * v;
                 } else {
-                    1.0
-                };
-                let apple_slide_e = if feed.anim_style == "apple" {
-                    ease_out_expo_like((line_elapsed / 0.50).min(1.0))
-                } else {
-                    1.0
-                };
-                let (line_y_enter, line_scale_enter, line_alpha_enter) = match feed.anim_style.as_str() {
-                    "none" => (0.0_f32, 1.0_f32, 1.0_f32),
-                    "soft" => {
-                        let t = (line_elapsed / 0.40).min(1.0);
-                        let e = ease_out_expo_like(t);
-                        ((1.0 - e) * 4.5 * scale, 1.0, e)
-                    }
-                    "dynamic" => {
-                        // Next -> Main: glides from next_base_y up to lyr_center_y while scaling up from sub_size -> base_curr_size
-                        let start_offset = 21.5 * scale * 1.24 * 0.5 + 29.0 * scale * 0.65;
-                        let glide = (1.0 - dynamic_e) * start_offset;
-                        let start_scale = 13.6_f32 / 21.5_f32;
-                        (glide, lerp(start_scale, 1.0, dynamic_e), lerp(0.55, 1.0, dynamic_e))
-                    }
-                    "apple" => {
-                        // Apple Music / Spotify Cinema glide: silky upward flow + soft scale & crossfade
-                        let glide = (1.0 - apple_slide_e) * (15.5 * scale);
-                        (glide, lerp(0.945, 1.0, apple_slide_e), lerp(0.12, 1.0, apple_slide_e))
-                    }
-                    _ => {
-                        // Exact Cobra Audio in-app lineRiseIn: 0.48s, 10px rise, 0.96 -> 1.0 scale
-                        let t = (line_elapsed / 0.48).min(1.0);
-                        let e = ease_out_expo_like(t);
-                        ((1.0 - e) * 10.0 * scale, lerp(0.96, 1.0, e), e)
-                    }
-                };
-                let is_cinema = feed.lyrics_style != "karaoke";
-                let active_rgb = if is_cinema {
-                    feed.text_color
-                } else {
-                    feed.active_color
-                };
-                let eff_shadow = if feed.text_shadow {
-                    feed.shadow_strength.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let max_text_w = (rect.width() - 36.0).max(200.0);
-
-                let sub_size = 13.6 * scale;
-                let base_curr_size = 21.5 * scale;
-                let curr_size = base_curr_size * line_scale_enter;
-                let line_gap = 29.0 * scale;
-                let row_gap = 4.0 * scale;
-                let base_row_h = base_curr_size * 1.24;
-                let sub_font = reg_font(sub_size);
-                let curr_font = bold_font(curr_size);
-
-                // Measure & wrap current line using fixed base_row_h so Prev/Next NEVER shift when words scale
-                let row_count: usize;
-                struct LayoutWord {
-                    galley: Arc<Galley>,
-                    base_w: f32,
-                    scaled_w: f32,
-                    height: f32,
-                    y_off: f32,
-                    col: Color32,
-                    glow_col: Option<Color32>,
+                    area.min.y += 34.0 * v;
                 }
-                let mut word_rows: Vec<(Vec<LayoutWord>, f32, f32)> = Vec::new();
-                let mut plain_curr_galley: Option<(Arc<Galley>, Color32, Option<Color32>)> = None;
+            }
 
-                if !feed.words.is_empty() {
-                    let space_w = painter
-                        .layout_no_wrap(" ".to_string(), curr_font.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                        .max(5.5 * scale);
+            let t = self.clock(now) + f.offset;
+            match self.draw_lyrics(&p, cfg, now, area, t, op, dt) {
+                Some(w) if w <= 0.0 => busy = true,
+                Some(w) => next = Some(next.map_or(w, |n: f64| n.min(w))),
+                None => {}
+            }
+            if self.lines_key.1 == 3 {
+                next = Some(next.map_or(1.0, |n| n.min(1.0)));
+            }
+            if let Some(r) = self.bg_rect.filter(|_| cfg.real_blur) {
+                add(&mut blur_area, r);
+            }
+            if !self.lines.is_empty() {
+                let half = if bottom { Rect::from_min_max(Pos2::new(area.left(), area.center().y), area.max) } else { Rect::from_min_max(area.min, Pos2::new(area.right(), area.center().y)) };
+                add(&mut used, half.shrink2(Vec2::new(area.width() * 0.12, 0.0)));
+            }
+            hit.all = used.map(px);
 
-                    let mut current_row: Vec<LayoutWord> = Vec::new();
-                    let mut row_w = 0.0_f32;
-                    let mut row_h = 0.0_f32;
-
-                    for (idx, w) in feed.words.iter().enumerate() {
-                        let wa_elapsed = self
-                            .word_anims
-                            .get(idx)
-                            .map(|wa| now.duration_since(wa.changed_at).as_secs_f32())
-                            .unwrap_or(1.0);
-
-                        let (y_off, w_scale, col, glow_strength) = match w.state {
-                            2 => {
-                                let (yb, sb) = match feed.anim_style.as_str() {
-                                    "cobra" => {
-                                        // Cobra bounce pop with smooth settle-back so last word never stays stuck raised
-                                        if wa_elapsed < 0.16 {
-                                            let k = ease_out_expo_like(wa_elapsed / 0.16);
-                                            (lerp(0.0, -4.0 * scale, k), lerp(1.0, 1.08, k))
-                                        } else if wa_elapsed < 0.36 {
-                                            let k = ease_out_expo_like((wa_elapsed - 0.16) / 0.20);
-                                            (lerp(-4.0 * scale, -1.2 * scale, k), lerp(1.08, 1.025, k))
-                                        } else if wa_elapsed < 0.68 {
-                                            let k = ease_out_expo_like((wa_elapsed - 0.36) / 0.32);
-                                            (lerp(-1.2 * scale, 0.0, k), lerp(1.025, 1.0, k))
-                                        } else {
-                                            (0.0, 1.0)
-                                        }
-                                    }
-                                    "apple" | "dynamic" => {
-                                        // Silky smoothstep lift + graceful settle back to baseline
-                                        if wa_elapsed < 0.28 {
-                                            let p = (wa_elapsed / 0.28).clamp(0.0, 1.0);
-                                            let k = p * p * (3.0 - 2.0 * p);
-                                            (lerp(0.0, -2.2 * scale, k), lerp(1.0, 1.035, k))
-                                        } else if wa_elapsed < 0.66 {
-                                            let p = ((wa_elapsed - 0.28) / 0.38).clamp(0.0, 1.0);
-                                            let k = p * p * (3.0 - 2.0 * p);
-                                            (lerp(-2.2 * scale, 0.0, k), lerp(1.035, 1.0, k))
-                                        } else {
-                                            (0.0, 1.0)
-                                        }
-                                    }
-                                    _ => (0.0, 1.0),
-                                };
-                                let color_t = match feed.anim_style.as_str() {
-                                    "none" => 1.0,
-                                    "apple" => {
-                                        let p = (wa_elapsed / 0.28).clamp(0.0, 1.0);
-                                        p * p * (3.0 - 2.0 * p)
-                                    }
-                                    _ => ease_out_expo_like((wa_elapsed / 0.24).clamp(0.0, 1.0)),
-                                };
-                                let alpha = (255.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
-                                let c = lerp_rgb(feed.text_color, active_rgb, color_t, alpha);
-                                (yb, sb, c, color_t)
-                            }
-                            1 => {
-                                let dur = if feed.anim_style == "apple" { 0.34 } else { 0.28 };
-                                let k = ease_out_expo_like((wa_elapsed / dur).clamp(0.0, 1.0));
-                                let start_y = if feed.anim_style == "apple" { -2.2 * scale } else { -0.8 * scale };
-                                let start_s = if feed.anim_style == "apple" { 1.035 } else { 1.018 };
-                                let yb = lerp(start_y, 0.0, k);
-                                let sb = lerp(start_s, 1.0, k);
-                                let alpha = (255.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
-                                let c = Color32::from_rgba_unmultiplied(
-                                    feed.text_color[0],
-                                    feed.text_color[1],
-                                    feed.text_color[2],
-                                    alpha,
-                                );
-                                (yb, sb, c, 0.25 * (1.0 - k * 0.5))
-                            }
-                            _ => {
-                                let alpha = (135.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
-                                let c = Color32::from_rgba_unmultiplied(
-                                    feed.text_color[0],
-                                    feed.text_color[1],
-                                    feed.text_color[2],
-                                    alpha,
-                                );
-                                (0.0, 1.0, c, 0.0)
-                            }
-                        };
-
-                        let base_g = painter.layout_no_wrap(w.text.clone(), bold_font(base_curr_size), Color32::PLACEHOLDER);
-                        let base_w = base_g.size().x;
-                        let galley = if (w_scale - 1.0).abs() < 0.002 && (line_scale_enter - 1.0).abs() < 0.002 {
-                            base_g
-                        } else {
-                            let w_font = bold_font(curr_size * w_scale);
-                            painter.layout_no_wrap(w.text.clone(), w_font, Color32::PLACEHOLDER)
-                        };
-                        let gw = galley.size().x;
-                        let gh = galley.size().y;
-
-                        let glow_base = if feed.text_glow {
-                            44.0
-                        } else if feed.anim_style == "apple" && w.state == 2 {
-                            22.0
-                        } else {
-                            0.0
-                        };
-                        let glow_col = if glow_base > 0.0 && glow_strength > 0.04 {
-                            let ga = (glow_base * glow_strength * op * line_alpha_enter)
-                                .round()
-                                .clamp(0.0, 255.0) as u8;
-                            Some(Color32::from_rgba_unmultiplied(
-                                active_rgb[0],
-                                active_rgb[1],
-                                active_rgb[2],
-                                ga,
-                            ))
-                        } else {
-                            None
-                        };
-
-                        let needed_w = if current_row.is_empty() {
-                            base_w
-                        } else {
-                            space_w + base_w
-                        };
-                        if !current_row.is_empty() && row_w + needed_w > max_text_w {
-                            word_rows.push((current_row, row_w, row_h));
-                            current_row = Vec::new();
-                            row_w = 0.0;
-                            row_h = 0.0;
-                        }
-                        if !current_row.is_empty() {
-                            row_w += space_w;
-                        }
-                        row_w += base_w;
-                        row_h = row_h.max(gh);
-                        current_row.push(LayoutWord {
-                            galley,
-                            base_w,
-                            scaled_w: gw,
-                            height: gh,
-                            y_off,
-                            col,
-                            glow_col,
-                        });
-                    }
-                    if !current_row.is_empty() {
-                        word_rows.push((current_row, row_w, row_h));
-                    }
-                    row_count = word_rows.len().max(1);
-                } else {
-                    let display_curr = if feed.loading && (feed.curr.is_empty() || feed.curr.contains("Memuat")) {
-                        let t = ctx.input(|i| i.time) as usize;
-                        let dots = match (t * 2) % 4 {
-                            0 => "",
-                            1 => ".",
-                            2 => "..",
-                            _ => "...",
-                        };
-                        format!("Memuat lirik{}", dots)
-                    } else {
-                        feed.curr.clone()
-                    };
-                    let galley = layout_wrapped_centered(ctx, &display_curr, curr_font, max_text_w);
-                    row_count = galley.rows.len().max(1);
-                    let alpha = (255.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
-                    let col = Color32::from_rgba_unmultiplied(
-                        feed.text_color[0],
-                        feed.text_color[1],
-                        feed.text_color[2],
-                        alpha,
-                    );
-                    let glow_col = if feed.text_glow {
-                        let ga = (36.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
-                        Some(Color32::from_rgba_unmultiplied(
-                            active_rgb[0],
-                            active_rgb[1],
-                            active_rgb[2],
-                            ga,
-                        ))
-                    } else {
-                        None
-                    };
-                    plain_curr_galley = Some((galley, col, glow_col));
+            if sh.move_mode.load(Relaxed) {
+                if let Some(r) = used {
+                    p.rect(r.expand(3.0), Rounding::same(14.0), rgba(cfg.active_color, 0.10 * op), Stroke::new(1.5_f32, rgba(cfg.active_color, 0.8 * op)));
                 }
+            }
 
-                // 1b. Clickable "Lewati Iklan" pill when YouTube/YTM ad is skippable
-                if feed.ad_skippable {
-                    let ad_rect = Rect::from_center_size(
-                        Pos2::new(cx, lyr_top_anchor + 13.0),
-                        Vec2::new(124.0, 26.0),
-                    );
-                    cur_ad_hit = Some(ad_rect);
-                    let ad_resp = ui.interact(ad_rect, ui.id().with("skip_ad_btn"), Sense::click());
-                    let hovered = ad_resp.hovered();
-                    if hovered {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let bg_col = if hovered {
-                        Color32::from_rgba_unmultiplied(125, 211, 252, (235.0 * op) as u8)
-                    } else {
-                        Color32::from_rgba_unmultiplied(20, 22, 28, (220.0 * op) as u8)
-                    };
-                    let fg_col = if hovered {
-                        Color32::from_rgb(15, 16, 20)
-                    } else {
-                        Color32::WHITE
-                    };
-                    painter.rect_filled(ad_rect, Rounding::same(13.0), bg_col);
-                    painter.rect_stroke(
-                        ad_rect,
-                        Rounding::same(13.0),
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(125, 211, 252, (190.0 * op) as u8)),
-                    );
-                    painter.text(
-                        ad_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Lewati Iklan >>",
-                        bold_font(12.0),
-                        fg_col,
-                    );
-                    if ad_resp.clicked() {
-                        send_media_cmd("skip_ad");
-                    }
-                    lyr_top_anchor += 34.0;
+            // Short confirmation for hotkeys.
+            let mut toast = sh.toast.lock().unwrap();
+            if let Some((msg, at)) = toast.as_ref() {
+                let age = now.duration_since(*at).as_secs_f32();
+                let a = smoothstep(age / 0.15) * smoothstep((1.9 - age) / 0.35) * smoothstep(self.vis);
+                let g = p.layout_no_wrap(msg.clone(), paint::bold(12.0), Color32::PLACEHOLDER);
+                let y = if bottom { rect.top() + 20.0 } else { rect.bottom() - 20.0 };
+                let r = Rect::from_center_size(Pos2::new(rect.center().x, y), g.size() + Vec2::new(26.0, 12.0));
+                p.rect_filled(r, Rounding::same(14.0), rgba([16, 17, 22], 0.92 * a));
+                paint::text(&p, g, r.center(), 1.0, rgba([255; 3], a), 1.0, TextFx::default());
+                busy = true;
+                if age > 1.9 {
+                    *toast = None;
                 }
-                *self.bar_hit_rect.lock().unwrap() = (cur_bar_hit, cur_ad_hit, ctx.pixels_per_point());
+            }
+            drop(toast);
+            *sh.hit.lock().unwrap() = hit;
 
-                let base_curr_h = row_count as f32 * base_row_h
-                    + (row_count.saturating_sub(1) as f32) * row_gap;
-                let lyr_center_y = lyr_top_anchor
-                    + (if feed.show_prev_next {
-                        line_gap + base_curr_h * 0.5
-                    } else {
-                        base_curr_h * 0.5 + 8.0
-                    });
-
-                let prev_base_y = lyr_center_y - base_curr_h * 0.5 - line_gap * 0.65;
-                let next_base_y = lyr_center_y + base_curr_h * 0.5 + line_gap * 0.65;
-                let line_y_enter = if is_dynamic {
-                    (1.0 - dynamic_e) * (base_curr_h * 0.5 + line_gap * 0.65)
-                } else {
-                    line_y_enter
-                };
-                let prev_draw_y = if is_dynamic {
-                    lerp(lyr_center_y, prev_base_y, dynamic_e)
-                } else if feed.anim_style == "apple" {
-                    lerp(prev_base_y + line_gap * 0.48, prev_base_y, apple_slide_e)
-                } else {
-                    prev_base_y
-                };
-                let next_draw_y = if is_dynamic {
-                    lerp(next_base_y + line_gap * 0.65, next_base_y, dynamic_e)
-                } else if feed.anim_style == "apple" {
-                    lerp(next_base_y + line_gap * 0.36, next_base_y, apple_slide_e)
-                } else {
-                    next_base_y
-                };
-
-                // Adaptive Lyrics Background + Real Backdrop Blur (3 Modes: feather / capsule / box)
-                if feed.lyrics_bg {
-                    let mut curr_w = 0.0_f32;
-                    if let Some((ref g, _, _)) = plain_curr_galley {
-                        curr_w = curr_w.max(g.size().x);
-                    } else if !word_rows.is_empty() {
-                        for (_, rw, _) in &word_rows {
-                            curr_w = curr_w.max(*rw);
-                        }
-                    }
-                    let prev_info = if feed.show_prev_next && !feed.prev.is_empty() {
-                        let g = layout_wrapped_centered(ctx, &feed.prev, sub_font.clone(), max_text_w);
-                        Some((g.size().x, g.size().y))
-                    } else {
-                        None
-                    };
-                    let next_info = if feed.show_prev_next && !feed.next.is_empty() {
-                        let g = layout_wrapped_centered(ctx, &feed.next, sub_font.clone(), max_text_w);
-                        Some((g.size().x, g.size().y))
-                    } else {
-                        None
-                    };
-                    let mut max_w = curr_w;
-                    if let Some((pw, _)) = prev_info {
-                        max_w = max_w.max(pw);
-                    }
-                    if let Some((nw, _)) = next_info {
-                        max_w = max_w.max(nw);
-                    }
-
-                    let lyr_blur_interval = Duration::from_millis(if effective_playing || anim_running {
-                        50
-                    } else {
-                        180
-                    });
-
-                    if max_w > 10.0 {
-                        match feed.lyrics_bg_mode.as_str() {
-                            "capsule" => {
-                                // Tight per-line capsules hugging each individual text line's width
-                                let sub_alpha = (210.0 * feed.lyrics_bg_opacity * op).round().clamp(0.0, 255.0) as u8;
-                                let sub_fill = Color32::from_rgba_unmultiplied(
-                                    feed.bg_color[0],
-                                    feed.bg_color[1],
-                                    feed.bg_color[2],
-                                    sub_alpha,
-                                );
-                                let pill_stroke = if feed.show_outline {
-                                    Stroke::new(
-                                        1.0_f32,
-                                        Color32::from_rgba_unmultiplied(
-                                            feed.outline_color[0],
-                                            feed.outline_color[1],
-                                            feed.outline_color[2],
-                                            (38.0 * op).round().clamp(0.0, 255.0) as u8,
-                                        ),
-                                    )
-                                } else {
-                                    Stroke::NONE
-                                };
-
-                                let prev_rect = prev_info.and_then(|(pw, ph)| {
-                                    if pw > 6.0 {
-                                        let w = (pw + 24.0).min(rect.width() - 16.0);
-                                        let h = (ph + 8.0).max(sub_size + 8.0);
-                                        Some(Rect::from_center_size(Pos2::new(cx, prev_draw_y), Vec2::new(w, h)))
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let next_offset_cap = if !feed.curr2.is_empty() { 24.0 * scale } else { 0.0 };
-                                let next_rect = next_info.and_then(|(nw, nh)| {
-                                    if nw > 6.0 {
-                                        let w = (nw + 24.0).min(rect.width() - 16.0);
-                                        let h = (nh + 8.0).max(sub_size + 8.0);
-                                        Some(Rect::from_center_size(Pos2::new(cx, next_draw_y + next_offset_cap), Vec2::new(w, h)))
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let curr_rect = if curr_w > 6.0 {
-                                    let cw_pill = (curr_w + 32.0).min(rect.width() - 12.0);
-                                    let ch_pill = (base_curr_h + 14.0).max(base_curr_size + 12.0);
-                                    Some(Rect::from_center_size(
-                                        Pos2::new(cx, lyr_center_y + line_y_enter * 0.35),
-                                        Vec2::new(cw_pill, ch_pill),
-                                    ))
-                                } else {
-                                    None
-                                };
-
-                                if feed.real_blur {
-                                    if self.overlay_hwnd == 0 {
-                                        self.overlay_hwnd = backdrop_blur::find_overlay_hwnd();
-                                    }
-                                    if self.overlay_hwnd != 0 && !self.capture_excluded {
-                                        self.capture_excluded =
-                                            backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, true);
-                                    }
-                                    if !anim_running
-                                        && self.capture_excluded
-                                        && self.last_lyrics_backdrop_at.elapsed() >= lyr_blur_interval
-                                    {
-                                        self.last_lyrics_backdrop_at = now;
-                                        self.last_feathered_sig = (0, 0, [0, 0, 0], 0);
-                                        let ppp = ctx.pixels_per_point();
-
-                                        if let Some(pr) = prev_rect {
-                                            if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_lyrics(
-                                                self.overlay_hwnd,
-                                                (pr.left() * ppp).round() as i32,
-                                                (pr.top() * ppp).round() as i32,
-                                                (pr.width() * ppp).round() as i32,
-                                                (pr.height() * ppp).round() as i32,
-                                                feed.blur_radius,
-                                                pr.height() * 0.5 * ppp,
-                                                None,
-                                            ) {
-                                                let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                                if let Some(tex) = &mut self.prev_backdrop_tex {
-                                                    tex.set(img, TextureOptions::LINEAR);
-                                                } else {
-                                                    self.prev_backdrop_tex = Some(ctx.load_texture(
-                                                        "overlay_prev_backdrop",
-                                                        img,
-                                                        TextureOptions::LINEAR,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        if let Some(cr) = curr_rect {
-                                            if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_lyrics(
-                                                self.overlay_hwnd,
-                                                (cr.left() * ppp).round() as i32,
-                                                (cr.top() * ppp).round() as i32,
-                                                (cr.width() * ppp).round() as i32,
-                                                (cr.height() * ppp).round() as i32,
-                                                feed.blur_radius,
-                                                cr.height() * 0.5 * ppp,
-                                                None,
-                                            ) {
-                                                let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                                if let Some(tex) = &mut self.lyrics_backdrop_tex {
-                                                    tex.set(img, TextureOptions::LINEAR);
-                                                } else {
-                                                    self.lyrics_backdrop_tex = Some(ctx.load_texture(
-                                                        "overlay_lyrics_backdrop",
-                                                        img,
-                                                        TextureOptions::LINEAR,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        if let Some(nr) = next_rect {
-                                            if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_lyrics(
-                                                self.overlay_hwnd,
-                                                (nr.left() * ppp).round() as i32,
-                                                (nr.top() * ppp).round() as i32,
-                                                (nr.width() * ppp).round() as i32,
-                                                (nr.height() * ppp).round() as i32,
-                                                feed.blur_radius,
-                                                nr.height() * 0.5 * ppp,
-                                                None,
-                                            ) {
-                                                let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                                if let Some(tex) = &mut self.next_backdrop_tex {
-                                                    tex.set(img, TextureOptions::LINEAR);
-                                                } else {
-                                                    self.next_backdrop_tex = Some(ctx.load_texture(
-                                                        "overlay_next_backdrop",
-                                                        img,
-                                                        TextureOptions::LINEAR,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    self.lyrics_backdrop_tex = None;
-                                    self.prev_backdrop_tex = None;
-                                    self.next_backdrop_tex = None;
-                                }
-
-                                if let Some(pr) = prev_rect {
-                                    if feed.real_blur {
-                                        if let Some(tex) = &self.prev_backdrop_tex {
-                                            painter.image(
-                                                tex.id(),
-                                                pr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, (230.0 * op) as u8),
-                                            );
-                                        }
-                                    }
-                                    painter.rect(pr, Rounding::same(pr.height() * 0.5), sub_fill, Stroke::NONE);
-                                }
-                                if let Some(nr) = next_rect {
-                                    if feed.real_blur {
-                                        if let Some(tex) = &self.next_backdrop_tex {
-                                            painter.image(
-                                                tex.id(),
-                                                nr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, (230.0 * op) as u8),
-                                            );
-                                        }
-                                    }
-                                    painter.rect(nr, Rounding::same(nr.height() * 0.5), sub_fill, Stroke::NONE);
-                                }
-                                if let Some(cr) = curr_rect {
-                                    if feed.real_blur {
-                                        if let Some(tex) = &self.lyrics_backdrop_tex {
-                                            painter.image(
-                                                tex.id(),
-                                                cr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * op) as u8),
-                                            );
-                                        }
-                                    }
-                                    let lbg_alpha = (255.0 * feed.lyrics_bg_opacity * op).round().clamp(0.0, 255.0) as u8;
-                                    let lbg_fill = Color32::from_rgba_unmultiplied(
-                                        feed.bg_color[0],
-                                        feed.bg_color[1],
-                                        feed.bg_color[2],
-                                        lbg_alpha,
-                                    );
-                                    painter.rect(cr, Rounding::same(cr.height() * 0.5), lbg_fill, pill_stroke);
-                                }
-                            }
-                            "box" => {
-                                // Classic unified rounded box around visible lyrics lines
-                                let top_y = if prev_info.is_some() {
-                                    prev_base_y - sub_size * 0.6
-                                } else {
-                                    lyr_center_y - base_curr_h * 0.5
-                                };
-                                let bot_y = if next_info.is_some() {
-                                    next_base_y + sub_size * 0.6
-                                } else {
-                                    lyr_center_y + base_curr_h * 0.5
-                                };
-                                let pad_x = 18.0_f32;
-                                let pad_y = 9.0_f32;
-                                let lbg_w = (max_w + pad_x * 2.0).min(rect.width() - 12.0);
-                                let lbg_rect = Rect::from_min_max(
-                                    Pos2::new(cx - lbg_w * 0.5, (top_y - pad_y).max(rect.top() + 4.0)),
-                                    Pos2::new(cx + lbg_w * 0.5, (bot_y + pad_y).min(rect.bottom() - 4.0)),
-                                );
-                                let lbg_rad = Rounding::same(14.0);
-
-                                if feed.real_blur {
-                                    if self.overlay_hwnd == 0 {
-                                        self.overlay_hwnd = backdrop_blur::find_overlay_hwnd();
-                                    }
-                                    if self.overlay_hwnd != 0 && !self.capture_excluded {
-                                        self.capture_excluded =
-                                            backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, true);
-                                    }
-                                    if !anim_running
-                                        && self.capture_excluded
-                                        && self.last_lyrics_backdrop_at.elapsed() >= lyr_blur_interval
-                                    {
-                                        self.last_lyrics_backdrop_at = now;
-                                        self.last_feathered_sig = (0, 0, [0, 0, 0], 0);
-                                        let ppp = ctx.pixels_per_point();
-                                        if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_lyrics(
-                                            self.overlay_hwnd,
-                                            (lbg_rect.left() * ppp).round() as i32,
-                                            (lbg_rect.top() * ppp).round() as i32,
-                                            (lbg_rect.width() * ppp).round() as i32,
-                                            (lbg_rect.height() * ppp).round() as i32,
-                                            feed.blur_radius,
-                                            14.0 * ppp,
-                                            None,
-                                        ) {
-                                            let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                            if let Some(tex) = &mut self.lyrics_backdrop_tex {
-                                                tex.set(img, TextureOptions::LINEAR);
-                                            } else {
-                                                self.lyrics_backdrop_tex = Some(ctx.load_texture(
-                                                    "overlay_lyrics_backdrop",
-                                                    img,
-                                                    TextureOptions::LINEAR,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    if let Some(tex) = &self.lyrics_backdrop_tex {
-                                        painter.image(
-                                            tex.id(),
-                                            lbg_rect,
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * op) as u8),
-                                        );
-                                    }
-                                } else if self.lyrics_backdrop_tex.is_some() {
-                                    self.lyrics_backdrop_tex = None;
-                                }
-
-                                let lbg_alpha = (255.0 * feed.lyrics_bg_opacity * op).round().clamp(0.0, 255.0) as u8;
-                                let lbg_fill = Color32::from_rgba_unmultiplied(
-                                    feed.bg_color[0],
-                                    feed.bg_color[1],
-                                    feed.bg_color[2],
-                                    lbg_alpha,
-                                );
-                                let lbg_stroke = if feed.show_outline {
-                                    Stroke::new(
-                                        1.0_f32,
-                                        Color32::from_rgba_unmultiplied(
-                                            feed.outline_color[0],
-                                            feed.outline_color[1],
-                                            feed.outline_color[2],
-                                            (42.0 * op).round().clamp(0.0, 255.0) as u8,
-                                        ),
-                                    )
-                                } else {
-                                    Stroke::NONE
-                                };
-                                painter.rect(lbg_rect, lbg_rad, lbg_fill, lbg_stroke);
-                            }
-                            _ => {
-                                // "feather" (default): Organic Feather / Mist — soft 2D cosine falloff around text, zero rectangular border
-                                let top_y = if prev_info.is_some() {
-                                    prev_base_y - sub_size * 0.55
-                                } else {
-                                    lyr_center_y - base_curr_h * 0.5
-                                };
-                                let bot_y = if next_info.is_some() {
-                                    next_base_y + sub_size * 0.55
-                                } else {
-                                    lyr_center_y + base_curr_h * 0.5
-                                };
-                                let pad_x = 36.0_f32;
-                                let pad_y = 18.0_f32;
-                                let lbg_w = (max_w + pad_x * 2.0).min(rect.width() - 6.0);
-                                let lbg_rect = Rect::from_min_max(
-                                    Pos2::new(cx - lbg_w * 0.5, (top_y - pad_y).max(rect.top() + 2.0)),
-                                    Pos2::new(cx + lbg_w * 0.5, (bot_y + pad_y).min(rect.bottom() - 2.0)),
-                                );
-                                let ppp = ctx.pixels_per_point();
-                                let phys_w = (lbg_rect.width() * ppp).round() as i32;
-                                let phys_h = (lbg_rect.height() * ppp).round() as i32;
-
-                                if feed.real_blur {
-                                    if self.overlay_hwnd == 0 {
-                                        self.overlay_hwnd = backdrop_blur::find_overlay_hwnd();
-                                    }
-                                    if self.overlay_hwnd != 0 && !self.capture_excluded {
-                                        self.capture_excluded =
-                                            backdrop_blur::set_exclude_from_capture(self.overlay_hwnd, true);
-                                    }
-                                    if !anim_running
-                                        && self.capture_excluded
-                                        && self.last_lyrics_backdrop_at.elapsed() >= lyr_blur_interval
-                                    {
-                                        self.last_lyrics_backdrop_at = now;
-                                        self.last_feathered_sig = (0, 0, [0, 0, 0], 0);
-                                        if let Some((cw, ch, rgba)) = backdrop_blur::capture_blurred_lyrics(
-                                            self.overlay_hwnd,
-                                            (lbg_rect.left() * ppp).round() as i32,
-                                            (lbg_rect.top() * ppp).round() as i32,
-                                            phys_w,
-                                            phys_h,
-                                            feed.blur_radius,
-                                            0.0,
-                                            Some((feed.bg_color, feed.lyrics_bg_opacity)),
-                                        ) {
-                                            let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                            if let Some(tex) = &mut self.lyrics_backdrop_tex {
-                                                tex.set(img, TextureOptions::LINEAR);
-                                            } else {
-                                                self.lyrics_backdrop_tex = Some(ctx.load_texture(
-                                                    "overlay_lyrics_backdrop",
-                                                    img,
-                                                    TextureOptions::LINEAR,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    let op_q = (feed.lyrics_bg_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-                                    let sig = ((phys_w / 4), (phys_h / 4), feed.bg_color, op_q);
-                                    if self.lyrics_backdrop_tex.is_none() || self.last_feathered_sig != sig {
-                                        self.last_feathered_sig = sig;
-                                        if let Some((cw, ch, rgba)) = backdrop_blur::build_feathered_tint_image(
-                                            phys_w,
-                                            phys_h,
-                                            feed.bg_color,
-                                            feed.lyrics_bg_opacity,
-                                        ) {
-                                            let img = ColorImage::from_rgba_unmultiplied([cw, ch], &rgba);
-                                            if let Some(tex) = &mut self.lyrics_backdrop_tex {
-                                                tex.set(img, TextureOptions::LINEAR);
-                                            } else {
-                                                self.lyrics_backdrop_tex = Some(ctx.load_texture(
-                                                    "overlay_lyrics_backdrop",
-                                                    img,
-                                                    TextureOptions::LINEAR,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if let Some(tex) = &self.lyrics_backdrop_tex {
-                                    painter.image(
-                                        tex.id(),
-                                        lbg_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * op) as u8),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else if self.lyrics_backdrop_tex.is_some() {
-                    self.lyrics_backdrop_tex = None;
-                    self.last_feathered_sig = (0, 0, [0, 0, 0], 0);
-                }
-
-                // Outgoing old prev line (fades out & slides up in Dynamic Flow)
-                if is_dynamic && feed.show_prev_next && !self.prev_outgoing_text.is_empty() && dynamic_e < 0.99 {
-                    let out_y = lerp(prev_base_y, prev_base_y - line_gap * 0.65, dynamic_e);
-                    let out_alpha = op * 0.92 * (1.0 - dynamic_e);
-                    draw_wrapped_subline(
-                        ctx,
-                        painter,
-                        cx,
-                        out_y,
-                        max_text_w,
-                        &self.prev_outgoing_text,
-                        sub_font.clone(),
-                        feed.text_color,
-                        out_alpha,
-                        eff_shadow,
-                        feed.text_outline,
-                        feed.dof_blur,
-                    );
-                }
-
-                // Prev line (smooth glide in Dynamic Flow / Cinema Smooth Slide, stationary otherwise)
-                if feed.show_prev_next && !feed.prev.is_empty() {
-                    let prev_alpha = if is_dynamic {
-                        op * lerp(1.65, 0.92, dynamic_e)
-                    } else if feed.anim_style == "apple" {
-                        op * 0.92 * lerp(0.45, 1.0, apple_slide_e)
-                    } else {
-                        op * 0.92
-                    };
-                    let prev_font = if is_dynamic {
-                        if dynamic_e < 0.35 {
-                            bold_font(lerp(base_curr_size, sub_size, dynamic_e))
-                        } else {
-                            reg_font(lerp(base_curr_size, sub_size, dynamic_e))
-                        }
-                    } else {
-                        sub_font.clone()
-                    };
-                    draw_wrapped_subline(
-                        ctx,
-                        painter,
-                        cx,
-                        prev_draw_y,
-                        max_text_w,
-                        &feed.prev,
-                        prev_font,
-                        feed.text_color,
-                        prev_alpha,
-                        eff_shadow,
-                        feed.text_outline,
-                        feed.dof_blur,
-                    );
-                }
-
-                // Current line
-                let sh_a = (205.0 * eff_shadow * op * line_alpha_enter)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                let ol_a = (195.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8;
-
-                if let Some((galley, col, glow_col)) = plain_curr_galley {
-                    let gsize = galley.size();
-                    // With Align::Center, galley.rect is already centered around x = 0
-                    let anchor = Pos2::new(
-                        cx,
-                        lyr_center_y - gsize.y * 0.5 + line_y_enter,
-                    );
-                    draw_galley_effects(
-                        painter,
-                        anchor,
-                        galley,
-                        col,
-                        sh_a,
-                        feed.text_outline,
-                        ol_a,
-                        glow_col,
-                    );
-                } else if !word_rows.is_empty() {
-                    let space_w = painter
-                        .layout_no_wrap(" ".to_string(), bold_font(curr_size), Color32::WHITE)
-                        .size()
-                        .x
-                        .max(5.5 * scale);
-                    let mut y_cursor = lyr_center_y - (base_curr_h * line_scale_enter) * 0.5 + line_y_enter;
-                    let scaled_row_h = base_row_h * line_scale_enter;
-                    let scaled_row_gap = row_gap * line_scale_enter;
-
-                    for (row, rw, _rh) in word_rows {
-                        let scaled_rw = rw * line_scale_enter;
-                        let mut x_cursor = cx - scaled_rw * 0.5;
-                        for it in row {
-                            let scaled_slot_w = it.base_w * line_scale_enter;
-                            let slot_cx = x_cursor + scaled_slot_w * 0.5;
-                            let tl = Pos2::new(
-                                slot_cx - it.scaled_w * 0.5,
-                                y_cursor + (scaled_row_h - it.height) * 0.5 + it.y_off,
-                            );
-                            draw_galley_effects(
-                                painter,
-                                tl,
-                                it.galley,
-                                it.col,
-                                sh_a,
-                                feed.text_outline,
-                                ol_a,
-                                it.glow_col,
-                            );
-                            x_cursor += scaled_slot_w + space_w * line_scale_enter;
-                        }
-                        y_cursor += scaled_row_h + scaled_row_gap;
-                    }
-                }
-
-                // Next line (smooth glide in Cinema Smooth Slide, stationary otherwise)
-                if !feed.curr2.is_empty() {
-                    let duet_y = lyr_center_y + base_curr_h * 0.5 + 14.0 * scale + line_y_enter * 0.5;
-                    let duet_text = if !feed.words2.is_empty() {
-                        feed.words2.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
-                    } else {
-                        feed.curr2.clone()
-                    };
-                    let duet_galley = layout_wrapped_centered(ctx, &duet_text, bold_font(curr_size * 0.88), max_text_w);
-                    let dsize = duet_galley.size();
-                    let d_anchor = Pos2::new(cx, duet_y - dsize.y * 0.5);
-                    let d_col = Color32::from_rgba_unmultiplied(
-                        active_rgb[0],
-                        active_rgb[1],
-                        active_rgb[2],
-                        (245.0 * op * line_alpha_enter).round().clamp(0.0, 255.0) as u8,
-                    );
-                    draw_galley_effects(
-                        painter,
-                        d_anchor,
-                        duet_galley,
-                        d_col,
-                        sh_a,
-                        feed.text_outline,
-                        ol_a,
-                        None,
-                    );
-                }
-
-                if feed.show_prev_next && !feed.next.is_empty() {
-                    let next_offset = if !feed.curr2.is_empty() { 24.0 * scale } else { 0.0 };
-                    let next_alpha = if is_dynamic {
-                        op * 0.92 * dynamic_e
-                    } else if feed.anim_style == "apple" {
-                        op * 0.92 * lerp(0.18, 1.0, apple_slide_e)
-                    } else {
-                        op * 0.92
-                    };
-                    draw_wrapped_subline(
-                        ctx,
-                        painter,
-                        cx,
-                        next_draw_y + next_offset,
-                        max_text_w,
-                        &feed.next,
-                        sub_font,
-                        feed.text_color,
-                        next_alpha,
-                        eff_shadow,
-                        feed.text_outline,
-                        feed.dof_blur,
-                    );
+            let req = blur_area.filter(|_| hwnd != 0).map(|r| {
+                // Snap outwards to a coarse grid so small motions reuse the same capture area.
+                let b = px(r.intersect(rect));
+                blur::Request {
+                    hwnd,
+                    area: RectI { left: b.left & !31, top: b.top & !31, right: (b.right + 31) & !31, bottom: (b.bottom + 31) & !31 },
+                    radius_px: cfg.blur_radius * ppp,
+                    glass: cfg.glass,
                 }
             });
+            if req.is_none() {
+                self.plate = None;
+            }
+            self.backdrop.request(req);
+        });
+
+        // Capped frame rate: the GPU belongs to the game.
+        let frame = 1.0 / cfg.max_fps as f64;
+        if busy {
+            ctx.request_repaint_after(Duration::from_secs_f64(frame));
+        } else {
+            // The progress line advances slowly on its own.
+            let slow = (f.playing && cfg.show_progress && cfg.show_controls && self.bar_vis > 0.0).then_some(0.5);
+            if let Some(w) = [next, slow].into_iter().flatten().reduce(f64::min) {
+                ctx.request_repaint_after(Duration::from_secs_f64(w.clamp(frame, 5.0)));
+            }
+        }
     }
 }
 
 fn main() {
-    let state = Arc::new(Mutex::new(OverlayFeed::default()));
-    let state_bg = Arc::clone(&state);
-    let cover_rgba = Arc::new(Mutex::new(None));
-    let cover_bg = Arc::clone(&cover_rgba);
-    let hidden_flag = Arc::new(AtomicBool::new(false));
-    let hidden_bg = Arc::clone(&hidden_flag);
-    let bar_hit_rect = Arc::new(Mutex::new((None::<Rect>, None::<Rect>, 1.0_f32)));
-    let bar_hit_bg = Arc::clone(&bar_hit_rect);
-    let bass_targets = Arc::new(Mutex::new([0.0_f32; 12]));
-    let bass_bg = Arc::clone(&bass_targets);
+    // Replace a leftover instance (e.g. after a backend restart) instead of stacking two overlays.
+    let old = win::find_window(TITLE);
+    if win::is_window(old) {
+        win::request_close(old);
+        for _ in 0..40 {
+            if !win::is_window(old) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 
-    let native_options = eframe::NativeOptions {
+    let sh = Arc::new(Shared::default());
+    let (poke, rx) = mpsc::channel();
+    let options = eframe::NativeOptions {
         multisampling: 0,
         vsync: true,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Cobra Audio Overlay")
+            .with_title(TITLE)
             .with_transparent(true)
             .with_decorations(false)
             .with_always_on_top()
             .with_taskbar(false)
-            .with_mouse_passthrough(false)
-            .with_inner_size([484.0, 200.0])
-            .with_position([300.0, 18.0]),
+            .with_active(false)
+            .with_inner_size([500.0, 300.0]),
         ..Default::default()
     };
-
     let _ = eframe::run_native(
-        "Cobra Audio Overlay",
-        native_options,
+        TITLE,
+        options,
         Box::new(move |cc| {
-            let egui_ctx = cc.egui_ctx.clone();
-            thread::spawn(move || {
-                let start_time = Instant::now();
-                let mut fail_streak = 0u32;
-                let mut last_cov_ver = 0u64;
-                let mut was_hotkey_down = false;
-                let mut was_ct_hotkey_down = false;
-                let mut last_passthrough = false;
-                let mut cached_hwnd: isize = 0;
-                loop {
-                    // Global hotkey check (Ctrl+Shift+L or Alt+O)
-                    let hk_down = is_toggle_hotkey_down();
-                    if hk_down && !was_hotkey_down {
-                        let prev = hidden_bg.load(Ordering::Relaxed);
-                        hidden_bg.store(!prev, Ordering::Relaxed);
-                        egui_ctx.request_repaint();
-                    }
-                    was_hotkey_down = hk_down;
-
-                    // Global hotkey check for click-through toggle
-                    let (ct_hotkey, cur_ct, cur_show_controls, cur_ad_skip) = {
-                        let g = state_bg.lock().unwrap();
-                        (
-                            g.click_through_hotkey.clone(),
-                            g.click_through,
-                            g.show_controls,
-                            g.ad_skippable,
-                        )
-                    };
-                    let ct_down = is_custom_hotkey_down(&ct_hotkey);
-                    if ct_down && !was_ct_hotkey_down {
-                        {
-                            let mut g = state_bg.lock().unwrap();
-                            g.click_through = !g.click_through;
-                        }
-                        send_media_cmd("toggle_clickthrough");
-                        egui_ctx.request_repaint();
-                    }
-                    was_ct_hotkey_down = ct_down;
-
-                    let mut is_playing = false;
-                    let mut want_spectrum = false;
-                    let mut spec_gain = 1.35_f32;
-                    let mut spec_bars = 7usize;
-                    if let Some(new_feed) = fetch_overlay_feed() {
-                        fail_streak = 0;
-                        is_playing = new_feed.playing;
-                        want_spectrum = new_feed.show_controls && new_feed.show_spectrum;
-                        spec_gain = new_feed.spectrum_gain;
-                        spec_bars = new_feed.spectrum_bars;
-                        let cov_ver = new_feed.cover_version;
-                        if cov_ver > 0 && cov_ver != last_cov_ver {
-                            if let Some(bytes) = http_get_bytes("/api/overlay-cover") {
-                                if bytes.len() == 96 * 96 * 4 {
-                                    *cover_bg.lock().unwrap() = Some((cov_ver, bytes));
-                                    last_cov_ver = cov_ver;
-                                }
-                            }
-                        } else if cov_ver == 0 {
-                            last_cov_ver = 0;
-                        }
-
-                        let mut guard = state_bg.lock().unwrap();
-                        if *guard != new_feed {
-                            *guard = new_feed;
-                            egui_ctx.request_repaint();
-                        }
-                    } else {
-                        fail_streak += 1;
-                        if start_time.elapsed() > Duration::from_secs(4) && fail_streak > 120 {
-                            egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            break;
-                        }
-                    }
-
-                    let is_hidden = hidden_bg.load(Ordering::Relaxed);
-                    // Smart selective hit-testing: pass clicks through to the game everywhere outside the control bar / skip-ad pill
-                    let want_passthrough = if is_hidden || cur_ct || (!cur_show_controls && !cur_ad_skip) {
-                        true
-                    } else {
-                        if cached_hwnd == 0 {
-                            cached_hwnd = backdrop_blur::find_overlay_hwnd();
-                        }
-                        let (r1, r2, ppp) = *bar_hit_bg.lock().unwrap();
-                        if r1.is_some() || r2.is_some() {
-                            !is_cursor_in_rects(cached_hwnd, r1, r2, ppp)
-                        } else {
-                            false
-                        }
-                    };
-                    if want_passthrough != last_passthrough {
-                        last_passthrough = want_passthrough;
-                        egui_ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(want_passthrough));
-                    }
-
-                    if !is_hidden && want_spectrum {
-                        if let Some(bass) = fetch_bass_spectrum(spec_gain, spec_bars) {
-                            *bass_bg.lock().unwrap() = bass;
-                            if bass.iter().any(|&v| v > 0.01) {
-                                egui_ctx.request_repaint();
-                            }
-                        }
-                    }
-
-                    // Adaptive polling: 35ms when spectrum or skip-ad button is active, 90ms when playing, 220ms/300ms paused/hidden
-                    let sleep_ms = if is_hidden {
-                        300
-                    } else if want_spectrum || cur_ad_skip {
-                        35
-                    } else if !is_playing {
-                        220
-                    } else {
-                        90
-                    };
-                    thread::sleep(Duration::from_millis(sleep_ms));
-                }
-            });
-            Ok(Box::new(LyricsOverlayApp::new(cc, state, cover_rgba, hidden_flag, bar_hit_rect, bass_targets)))
+            let (s, c) = (Arc::clone(&sh), cc.egui_ctx.clone());
+            thread::spawn(move || feed_thread(s, c, rx));
+            let (s, c) = (Arc::clone(&sh), cc.egui_ctx.clone());
+            thread::spawn(move || spectrum_thread(s, c));
+            let (s, c, k) = (Arc::clone(&sh), cc.egui_ctx.clone(), poke.clone());
+            thread::spawn(move || input_thread(s, c, k));
+            Ok(Box::new(App::new(cc, sh, poke)))
         }),
     );
 }

@@ -2,6 +2,7 @@
 //!
 //! Endpoints (127.0.0.1:19848 only):
 //!   GET /stream  persistent binary stream of frames (Studio, ~60 fps, no per-frame HTTP overhead)
+//!   GET /low-stream  persistent stream of 256-byte frames, ~60 fps (game overlay)
 //!   GET /low     256 raw bytes of the lowest FFT bins (game overlay, cheap)
 //!   GET /bass    5 comma-separated bass bands (legacy)
 //!   GET /        JSON {active,sampleRate,device,freq[2048],wave[256]} (legacy fallback)
@@ -45,10 +46,12 @@ struct AudioBuffer {
     ring: VecDeque<f32>,
     sample_rate: u32,
     device_name: String,
+    last_push_ms: u64,
 }
 
 impl AudioBuffer {
     fn push_frames<I: Iterator<Item = f32>>(&mut self, samples: I) {
+        self.last_push_ms = now_ms();
         self.ring.extend(samples);
         let len = self.ring.len();
         if len > FFT_SIZE {
@@ -137,7 +140,7 @@ fn open_default_device() -> (cpal::Device, cpal::SupportedStreamConfig, String) 
     }
 }
 
-fn serve_stream(mut s: TcpStream, shared: Arc<Shared>, cors: String) {
+fn serve_stream(mut s: TcpStream, shared: Arc<Shared>, cors: String, low: bool) {
     if shared.open_streams.fetch_add(1, Ordering::SeqCst) >= MAX_STREAMS {
         shared.open_streams.fetch_sub(1, Ordering::SeqCst);
         respond(&mut s, "503 Service Unavailable", "text/plain", &cors, b"too many streams");
@@ -152,13 +155,19 @@ fn serve_stream(mut s: TcpStream, shared: Arc<Shared>, cors: String) {
     let mut buf = Vec::with_capacity(FRAME_LEN);
     if s.write_all(head.as_bytes()).is_ok() {
         loop {
-            shared.last_full_req.store(now_ms(), Ordering::Relaxed);
+            let active = if low { &shared.last_low_req } else { &shared.last_full_req };
+            active.store(now_ms(), Ordering::Relaxed);
             let seq = shared.frame_seq.load(Ordering::Acquire);
             if seq != last_seq {
                 last_seq = seq;
                 buf.clear();
-                buf.extend_from_slice(&shared.frame.lock().unwrap());
-                if buf.len() == FRAME_LEN && s.write_all(&buf).is_err() {
+                if low {
+                    buf.extend_from_slice(&*shared.low.lock().unwrap());
+                } else {
+                    buf.extend_from_slice(&shared.frame.lock().unwrap());
+                }
+                let want = if low { LOW_BINS } else { FRAME_LEN };
+                if buf.len() == want && s.write_all(&buf).is_err() {
                     break;
                 }
             }
@@ -173,6 +182,7 @@ fn main() {
         ring: VecDeque::from(vec![0.0f32; FFT_SIZE]),
         sample_rate: 48000,
         device_name: String::from("System Loopback"),
+        last_push_ms: now_ms(),
     }));
 
     let (device, supported, dev_name) = open_default_device();
@@ -201,7 +211,12 @@ fn main() {
         }
     });
 
-    let err_fn = |err| eprintln!("Stream error: {err}");
+    // A failed stream never recovers by itself (sleep, sample-rate change, driver reset) and used to
+    // leave the spectrum dead until restart. cobra-backend respawns the bridge within seconds.
+    let err_fn = |err| {
+        eprintln!("Stream error: {err}");
+        std::process::exit(1);
+    };
     let stream_audio = Arc::clone(&audio);
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
@@ -287,7 +302,12 @@ fn main() {
             }
 
             let (sr, dev) = {
-                let g = dsp_audio.lock().unwrap();
+                let mut g = dsp_audio.lock().unwrap();
+                // WASAPI loopback delivers nothing at all while the system is silent. Without this
+                // the last samples stay in the buffer and the bars freeze mid-air after a pause.
+                if t_now.saturating_sub(g.last_push_ms) > 90 {
+                    g.ring.iter_mut().for_each(|v| *v = 0.0);
+                }
                 for (dst, &src) in samples.iter_mut().zip(g.ring.iter()) {
                     *dst = src;
                 }
@@ -340,7 +360,6 @@ fn main() {
                     f.clear();
                     f.extend_from_slice(&frame);
                 }
-                dsp.frame_seq.fetch_add(1, Ordering::Release);
 
                 if json_active {
                     let escaped_dev = dev.replace('\\', "\\\\").replace('"', "\\\"");
@@ -369,6 +388,7 @@ fn main() {
                 }
             }
 
+            dsp.frame_seq.fetch_add(1, Ordering::Release);
             thread::sleep(Duration::from_millis(16));
         }
     });
@@ -415,10 +435,11 @@ fn main() {
                 continue;
             }
             match path {
-                "/stream" => {
+                "/stream" | "/low-stream" => {
+                    let low = path == "/low-stream";
                     let sh2 = Arc::clone(&sh);
                     // Long-lived: give it its own thread so the pool stays free.
-                    thread::spawn(move || serve_stream(s, sh2, cors));
+                    thread::spawn(move || serve_stream(s, sh2, cors, low));
                 }
                 "/low" => {
                     sh.last_low_req.store(now_ms(), Ordering::Relaxed);

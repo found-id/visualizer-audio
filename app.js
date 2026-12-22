@@ -62,34 +62,15 @@
   const btnSkipAd = document.getElementById('btn-skip-ad');
   const btnVisPower = document.getElementById('btn-vis-power');
   const visEnabledToggle = document.getElementById('vis-enabled-toggle');
-  const overlayPosSelect = document.getElementById('overlay-pos-select');
-  const overlayStyleSelect = document.getElementById('overlay-style-select');
-  const overlayAnimSelect = document.getElementById('overlay-anim-select');
-  const overlayRealBlurToggle = document.getElementById('overlay-real-blur-toggle');
-  const overlayLyricsBgToggle = document.getElementById('overlay-lyrics-bg-toggle');
-  const overlayGlassToggle = document.getElementById('overlay-glass-toggle');
-  const overlaySpectrumToggle = document.getElementById('overlay-spectrum-toggle');
-  const overlaySpectrumStyleSelect = document.getElementById('overlay-spectrum-style-select');
-  const overlaySpectrumColor = document.getElementById('overlay-spectrum-color');
-  const overlayDofToggle = document.getElementById('overlay-dof-toggle');
-  const overlayPrevNextToggle = document.getElementById('overlay-prevnext-toggle');
   const overlayClickThroughToggle = document.getElementById('overlay-clickthrough-toggle');
   const btnClickThroughHotkey = document.getElementById('btn-clickthrough-hotkey');
   const clickThroughHotkeyHint = document.getElementById('clickthrough-hotkey-hint');
-  let clickThroughHotkey = localStorage.getItem('cobra_clickthrough_hotkey_v1') || 'Alt+T';
+  let clickThroughHotkey = 'Alt+T';
   const syncClickThroughHotkeyUi = () => {
     if (btnClickThroughHotkey) btnClickThroughHotkey.textContent = clickThroughHotkey;
     if (clickThroughHotkeyHint) clickThroughHotkeyHint.textContent = clickThroughHotkey;
   };
   syncClickThroughHotkeyUi();
-  const overlayBgToggle = document.getElementById('overlay-bg-toggle');
-  const overlayOutlineToggle = document.getElementById('overlay-outline-toggle');
-  const overlayShadowToggle = document.getElementById('overlay-shadow-toggle');
-  const overlayControlsToggle = document.getElementById('overlay-controls-toggle');
-  const overlayBgColor = document.getElementById('overlay-bg-color');
-  const overlayOutlineColor = document.getElementById('overlay-outline-color');
-  const overlayTextColor = document.getElementById('overlay-text-color');
-  const overlayActiveColor = document.getElementById('overlay-active-color');
   const btnOverlayResetPos = document.getElementById('btn-overlay-reset-pos');
   const ecoModeToggle = document.getElementById('eco-mode-toggle');
 
@@ -376,10 +357,7 @@
   let visualizerEnabled = true;
   let visPausedByOverlay = false;
   let appHibernated = document.hidden;
-  let overlayResetPosToken = 0;
   let liteTickerId = null;
-  let lastOverlaySig = '';
-  let lastOverlayPushMs = 0;
 
   const stars = Array.from({ length: 110 }, () => ({
     angle: Math.random() * Math.PI * 2,
@@ -471,7 +449,7 @@
         if (sliderId.includes('freq')) enforceFreqOrder(sliderId.startsWith('min'));
         if (sliderId.startsWith('lg-')) updateLiquidGlassVars();
         if (sliderId.startsWith('lyric-')) updateLyricAppearanceVars();
-        if (sliderId.startsWith('overlay-')) pushOverlayState(true);
+        if (sliderId.startsWith('overlay-')) pushOverlayConfig();
         if (sliderId === 'dpr-slider') resizeCanvas();
         updateFreqReadout();
         saveLastActiveState();
@@ -555,6 +533,7 @@
       customBgImage = img;
       customBgImageSrc = url;
       bgSelect.value = 'image';
+      saveLastActiveState();
     };
     img.onerror = () => showPresetFeedback('Gagal memuat gambar dari URL.');
     img.src = url;
@@ -997,7 +976,7 @@
   function renderLyricsList() {
     lyricsScrollBody.innerHTML = '';
     cachedLyricItems = [];
-    cachedActivePanelWords = [];
+    cachedPanelWords = [];
     activeLyricIdx = -1;
     activeWordIdx = -1;
     if (parsedLyrics.length === 0) {
@@ -1059,7 +1038,6 @@
     renderLyricsList();
     updateLiveTimelineAndLyrics();
     scrollActiveLyricIntoCenter(true);
-    pushOverlayState(true);
   }
 
   function populateCandidateSelector(candidates) {
@@ -1087,7 +1065,6 @@
     isLyricsFetching = true;
     lyricsStatusBadge.textContent = 'Mencari Better Lyrics...';
     lyricsQueryInput.value = title;
-    pushOverlayState(true);
     try {
       const freshParam = forceFresh ? '&fresh=1' : '';
       const albumParam = album ? `&album=${encodeURIComponent(album)}` : '';
@@ -1103,18 +1080,17 @@
         populateCandidateSelector([]);
         lyricsStatusBadge.textContent = 'Tidak ditemukan';
         renderLyricsList();
-        pushOverlayState(true);
         return;
       }
 
       const list = Array.isArray(data.candidates) && data.candidates.length > 0 ? data.candidates : [data];
       populateCandidateSelector(list);
       applyLyricsCandidate(list[0]);
+      if (forceFresh) sendLyricsToOverlay();
     } catch (_) {
       if (reqId === lyricsReqSeq) {
         isLyricsFetching = false;
         lyricsStatusBadge.textContent = 'Offline';
-        pushOverlayState(true);
       }
     }
   }
@@ -1139,9 +1115,6 @@
         coverBgImage = null;
       }
     } catch (_) {}
-    finally {
-      isPollingMedia = false;
-    }
   }
 
   function setPlayPauseIcon(isPlaying) {
@@ -1171,91 +1144,143 @@
         setTimeout(pollMediaSession, 750);
       }
     } catch (_) {}
-    finally {
-      isPollingMedia = false;
+  }
+
+  // Every overlay setting lives in this one table: config key -> [element id, default].
+  // Saving, restoring, presets and syncing all go through it, so a setting cannot be forgotten
+  // in one of those places. Ids ending in "-num" are slider/number pairs.
+  const OVERLAY_FIELDS = {
+    pos: ['overlay-pos-select', 'top'],
+    barWidth: ['overlay-width-num', 460],
+    scale: ['overlay-scale-num', 1.15],
+    opacity: ['overlay-opacity-num', 0.95],
+    lyricsStyle: ['overlay-style-select', 'cinema'],
+    animStyle: ['overlay-anim-select', 'cobra'],
+    dofBlur: ['overlay-dof-toggle', true],
+    showBg: ['overlay-bg-toggle', true],
+    glassEffect: ['overlay-glass-toggle', true],
+    realBlur: ['overlay-real-blur-toggle', true],
+    blurRadius: ['overlay-blur-radius-num', 10],
+    barRadius: ['overlay-radius-num', 16],
+    bgColor: ['overlay-bg-color', '#0f1014'],
+    bgOpacity: ['overlay-bg-opacity-num', 0.68],
+    showOutline: ['overlay-outline-toggle', true],
+    outlineColor: ['overlay-outline-color', '#ffffff'],
+    textColor: ['overlay-text-color', '#ffffff'],
+    activeColor: ['overlay-active-color', '#7dd3fc'],
+    textShadow: ['overlay-shadow-toggle', true],
+    shadowStrength: ['overlay-shadow-strength-num', 0.65],
+    textGlow: ['overlay-glow-toggle', false],
+    textOutline: ['overlay-text-outline-toggle', false],
+    showSpectrum: ['overlay-spectrum-toggle', true],
+    spectrumStyle: ['overlay-spectrum-style-select', 'pill'],
+    spectrumBars: ['overlay-spectrum-bars-num', 7],
+    spectrumGain: ['overlay-spectrum-gain-num', 1.35],
+    spectrumColor: ['overlay-spectrum-color', '#ffffff'],
+    lyricsBg: ['overlay-lyrics-bg-toggle', false],
+    lyricsBgMode: ['overlay-lyrics-bg-mode-select', 'feather'],
+    lyricsBgOpacity: ['overlay-lyrics-bg-opacity-num', 0.45],
+    showControls: ['overlay-controls-toggle', true],
+    autoHideBar: ['overlay-autohide-toggle', false],
+    showProgress: ['overlay-progress-toggle', true],
+    showPrevNext: ['overlay-prevnext-toggle', true],
+    clickThrough: ['overlay-clickthrough-toggle', false],
+    maxFps: ['overlay-fps-select', 60],
+  };
+  const OVERLAY_DEFAULTS = Object.freeze(
+    Object.fromEntries(Object.entries(OVERLAY_FIELDS).map(([key, [, def]]) => [key, def]))
+  );
+
+  function readOverlayConfig() {
+    const cfg = {};
+    for (const [key, [id, def]] of Object.entries(OVERLAY_FIELDS)) {
+      const el = document.getElementById(id);
+      if (typeof def === 'boolean') cfg[key] = el.checked;
+      else if (typeof def === 'number') cfg[key] = Number.isFinite(parseFloat(el.value)) ? parseFloat(el.value) : def;
+      else cfg[key] = el.value || def;
+    }
+    return cfg;
+  }
+
+  function writeOverlayConfig(cfg) {
+    for (const [key, [id, def]] of Object.entries(OVERLAY_FIELDS)) {
+      const val = cfg[key];
+      if (val === undefined || val === null) continue;
+      const el = document.getElementById(id);
+      if (typeof def === 'boolean') el.checked = Boolean(val);
+      else if (id.endsWith('-num')) setPair(id.replace(/-num$/, '-slider'), id, val);
+      else if (el.tagName !== 'SELECT' || [...el.options].some((o) => o.value === String(val))) el.value = val;
     }
   }
 
-  function buildOverlayConfigPayload() {
-    return {
-      pos: overlayPosSelect ? overlayPosSelect.value : 'top',
-      barWidth: getVal('overlay-width-num') || 460,
-      scale: getVal('overlay-scale-num') || 1.15,
-      opacity: getVal('overlay-opacity-num') || 0.95,
-      showPrevNext: overlayPrevNextToggle ? overlayPrevNextToggle.checked : true,
-      dofBlur: overlayDofToggle ? overlayDofToggle.checked : true,
-      lyricsStyle: overlayStyleSelect ? overlayStyleSelect.value : 'cinema',
-      animStyle: overlayAnimSelect ? overlayAnimSelect.value : 'cobra',
-      clickThrough: overlayClickThroughToggle ? overlayClickThroughToggle.checked : false,
-      clickThroughHotkey,
-      showBg: overlayBgToggle ? overlayBgToggle.checked : true,
-      glassEffect: overlayGlassToggle ? overlayGlassToggle.checked : true,
-      realBlur: overlayRealBlurToggle ? overlayRealBlurToggle.checked : true,
-      blurRadius: getVal('overlay-blur-radius-num') || 10,
-      barRadius: getVal('overlay-radius-num') || 16,
-      bgColor: overlayBgColor ? overlayBgColor.value : '#0f1014',
-      bgOpacity: overlayBgToggle ? getVal('overlay-bg-opacity-num') : 0.68,
-      showOutline: overlayOutlineToggle ? overlayOutlineToggle.checked : true,
-      outlineColor: overlayOutlineColor ? overlayOutlineColor.value : '#ffffff',
-      textColor: overlayTextColor ? overlayTextColor.value : '#ffffff',
-      activeColor: overlayActiveColor ? overlayActiveColor.value : '#7dd3fc',
-      textShadow: overlayShadowToggle ? overlayShadowToggle.checked : true,
-      shadowStrength: getVal('overlay-shadow-strength-num') ?? 0.65,
-      showSpectrum: overlaySpectrumToggle ? overlaySpectrumToggle.checked : true,
-      spectrumStyle: overlaySpectrumStyleSelect ? overlaySpectrumStyleSelect.value : 'pill',
-      spectrumBars: getVal('overlay-spectrum-bars-num') || 7,
-      spectrumGain: getVal('overlay-spectrum-gain-num') || 1.35,
-      spectrumColor: overlaySpectrumColor ? overlaySpectrumColor.value : '#ffffff',
-      lyricsBg: overlayLyricsBgToggle ? overlayLyricsBgToggle.checked : false,
-      lyricsBgOpacity: getVal('overlay-lyrics-bg-opacity-num') ?? 0.45,
-      showControls: overlayControlsToggle ? overlayControlsToggle.checked : true,
-      resetPosToken: overlayResetPosToken,
-    };
+  // Presets saved before the table existed used "overlayXxx" names inside the UI section.
+  function overlayConfigFromSettings(u) {
+    if (u.overlay) return u.overlay;
+    const renamed = { barWidth: 'overlayWidth', showPrevNext: 'overlayPrevNext' };
+    const cfg = {};
+    for (const key of Object.keys(OVERLAY_FIELDS)) {
+      cfg[key] = u[renamed[key] || `overlay${key[0].toUpperCase()}${key.slice(1)}`];
+    }
+    return cfg;
   }
 
-  function pushOverlayState(force = false) {
-    if (!gameOverlayRunning && !force) return;
-    const nowMs = performance.now();
-    const wordsPayload = [];
-    if (activeLyricIdx >= 0 && cachedCinemaWords.length > 0) {
-      for (const sp of cachedCinemaWords) {
-        const st = sp.classList.contains('word-active') ? 2 : sp.classList.contains('spoken') ? 1 : 0;
-        wordsPayload.push({ text: sp.textContent, state: st });
-      }
-    }
-    const prevText = lyricPrevEl.textContent || '';
-    const currText = isLyricsFetching
-      ? 'Memuat lirik...'
-      : activeLyricIdx >= 0 && parsedLyrics[activeLyricIdx]
-        ? parsedLyrics[activeLyricIdx].text
-        : currentMedia.active
-          ? currentMedia.title || '♪ ...'
-          : '♪ Menunggu musik...';
-    const nextText = isLyricsFetching ? '' : lyricNextEl.textContent || '';
-    const cfg = buildOverlayConfigPayload();
-    const sig = `${currentMedia.active ? 1 : 0}|${currentMedia.trackKey || ''}|${currentMedia.status}|${isLyricsFetching ? 1 : 0}|${activeLyricIdx}|${activeWordIdx}|${currText}|${JSON.stringify(cfg)}`;
-    if (!force && sig === lastOverlaySig && nowMs - lastOverlayPushMs < 1100) return;
-    lastOverlaySig = sig;
-    lastOverlayPushMs = nowMs;
-
-    fetch(`${BRIDGE_MEDIA_URL}/api/overlay-state`, {
+  function postOverlay(path, payload) {
+    return fetch(`${BRIDGE_MEDIA_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        active: currentMedia.active,
-        playing: currentMedia.status === 'Playing',
-        loading: isLyricsFetching,
-        trackKey: currentMedia.trackKey || '',
-        title: currentMedia.title || '',
-        artist: currentMedia.artist || '',
-        prev: isLyricsFetching ? '' : prevText,
-        curr: currText,
-        next: nextText,
-        words: isLyricsFetching ? [] : wordsPayload,
-        offsetSec: lyricOffsetSec,
-        config: cfg,
-      }),
+      body: JSON.stringify(payload),
     }).catch(() => {});
+  }
+
+  // The backend owns the overlay config. Studio loads it once and afterwards only sends real user
+  // changes, so opening Studio can no longer reset the overlay or undo its hotkeys.
+  let overlayConfigLoaded = false;
+  let overlayPushTimer = null;
+  let overlayPushExtra = {};
+  let overlayPushedAt = 0;
+
+  function pushOverlayConfig(extra = {}) {
+    Object.assign(overlayPushExtra, extra);
+    overlayPushedAt = performance.now();
+    clearTimeout(overlayPushTimer);
+    overlayPushTimer = setTimeout(() => {
+      postOverlay('/api/overlay-state', { config: { ...readOverlayConfig(), ...overlayPushExtra } });
+      overlayPushExtra = {};
+    }, 40);
+  }
+
+  async function loadOverlayConfig() {
+    overlayConfigLoaded = true;
+    try {
+      const res = await fetch(`${BRIDGE_MEDIA_URL}/api/overlay-state`, { cache: 'no-store' });
+      const { config } = await res.json();
+      if (!config) return;
+      writeOverlayConfig(config);
+      if (config.clickThroughHotkey) clickThroughHotkey = config.clickThroughHotkey;
+      syncClickThroughHotkeyUi();
+    } catch (_) {
+      overlayConfigLoaded = false;
+    }
+  }
+
+  // Lyrics the user picked or searched by hand also replace the ones in the overlay.
+  function sendLyricsToOverlay() {
+    if (!currentMedia.trackKey) return;
+    const lines = isSyncedLyrics
+      ? parsedLyrics.map((l, i) => ({
+          time: l.time,
+          endTime: l.endTime ?? parsedLyrics[i + 1]?.time ?? l.time + 5,
+          text: l.text,
+          words: l.words || null,
+        }))
+      : [];
+    postOverlay('/api/overlay-lyrics', { trackKey: currentMedia.trackKey, lines });
+  }
+
+  function setLyricOffset(sec) {
+    lyricOffsetSec = Math.max(-30, Math.min(30, Math.round(sec * 10) / 10)) || 0;
+    lyricOffsetVal.textContent = `${lyricOffsetSec >= 0 ? '+' : ''}${lyricOffsetSec.toFixed(1)}s`;
+    postOverlay('/api/overlay-state', { offsetSec: lyricOffsetSec });
   }
 
   function isVisualizerActive() {
@@ -1335,7 +1360,6 @@
 
   async function toggleGameOverlay(action = 'toggle') {
     try {
-      await pushOverlayState(true);
       const res = await fetch(`${BRIDGE_MEDIA_URL}/api/overlay?action=${encodeURIComponent(action)}`, {
         cache: 'no-store',
       });
@@ -1345,9 +1369,6 @@
         showPresetFeedback('Overlay binary sedang disiapkan atau belum tersedia.');
       }
     } catch (_) {}
-    finally {
-      isPollingMedia = false;
-    }
   }
 
   function syncMediaScopeOptions(sessions, currentScope) {
@@ -1388,6 +1409,14 @@
       const res = await fetch(`${BRIDGE_MEDIA_URL}/api/media`, { cache: 'no-store' });
       if (!res.ok) return;
       const data = await res.json();
+      if (!overlayConfigLoaded) loadOverlayConfig();
+      // The overlay can also be closed or made click-through from its own window / hotkey.
+      if (typeof data.overlayRunning === 'boolean' && data.overlayRunning !== gameOverlayRunning) {
+        syncOverlayButtons(data.overlayRunning);
+      }
+      if (typeof data.overlayClickThrough === 'boolean' && performance.now() - overlayPushedAt > 1500) {
+        overlayClickThroughToggle.checked = data.overlayClickThrough;
+      }
       syncMediaScopeOptions(data.sessions || [], data.scope);
       if (btnSkipAd) {
         const canSkipAd = Boolean(data.adActive && data.adSkippable);
@@ -1471,9 +1500,11 @@
       if (currentMedia.duration > 0) livePos = Math.min(currentMedia.duration, livePos);
     }
 
+    // This runs every frame: only touch the DOM when the visible value changes.
     if (!isSeeking && currentMedia.duration > 0) {
-      seekSlider.value = livePos;
-      timeCurrEl.textContent = formatTime(livePos);
+      const label = formatTime(livePos);
+      if (timeCurrEl.textContent !== label) timeCurrEl.textContent = label;
+      if (Math.abs(seekSlider.value - livePos) > currentMedia.duration / 1000) seekSlider.value = livePos;
     }
 
     if (isSyncedLyrics && parsedLyrics.length > 0) {
@@ -1504,7 +1535,7 @@
           else if (dist === 2) el.classList.add('dof-2');
           else el.classList.add('dof-far');
         }
-        cachedActivePanelWords =
+        cachedPanelWords =
           idx >= 0 && cachedLyricItems[idx]
             ? [...cachedLyricItems[idx].querySelectorAll('.lyric-word')]
             : [];
@@ -1515,7 +1546,7 @@
       if (activeLyricIdx >= 0) {
         const lineObj = parsedLyrics[activeLyricIdx];
         const cinemaWords = cachedCinemaWords;
-        const panelWords = cachedActivePanelWords;
+        const panelWords = cachedPanelWords;
 
         if (!lyricWordAnimToggle.checked) {
           if (activeWordIdx !== -2) {
@@ -1588,7 +1619,6 @@
       }
     }
 
-    pushOverlayState(false);
 
     const showCinema =
       (isWebOverlayMode || cinemaLyricsToggle.checked) &&
@@ -2365,7 +2395,14 @@
     const doSave = () => {
       try {
         const state = captureCurrentSettings();
-        localStorage.setItem(LAST_SESSION_STATE_KEY, JSON.stringify(state));
+        try {
+          localStorage.setItem(LAST_SESSION_STATE_KEY, JSON.stringify(state));
+        } catch (_) {
+          // A large background image can exceed the storage quota. Losing only the image is
+          // better than silently losing every setting.
+          state.bg.bgUrl = '';
+          localStorage.setItem(LAST_SESSION_STATE_KEY, JSON.stringify(state));
+        }
       } catch (_) {}
     };
 
@@ -2438,30 +2475,7 @@
         lyricWordAnim: lyricWordAnimToggle.checked,
         lyricOffset: lyricOffsetSec,
         mediaScope: mediaScopeSelect ? mediaScopeSelect.value : 'music',
-        overlayPos: overlayPosSelect ? overlayPosSelect.value : 'top',
-        overlayWidth: getVal('overlay-width-num') || 460,
-        overlayScale: getVal('overlay-scale-num') || 1.15,
-        overlayOpacity: getVal('overlay-opacity-num') || 0.95,
-        overlayBgOpacity: getVal('overlay-bg-opacity-num'),
-        overlayBgColor: overlayBgColor ? overlayBgColor.value : '#0f1014',
-        overlayOutlineColor: overlayOutlineColor ? overlayOutlineColor.value : '#ffffff',
-        overlayTextColor: overlayTextColor ? overlayTextColor.value : '#ffffff',
-        overlayActiveColor: overlayActiveColor ? overlayActiveColor.value : '#7dd3fc',
-        overlayDofBlur: overlayDofToggle ? overlayDofToggle.checked : true,
-        overlayLyricsStyle: overlayStyleSelect ? overlayStyleSelect.value : 'cinema',
-        overlayShowBg: overlayBgToggle ? overlayBgToggle.checked : true,
-        overlayGlassEffect: overlayGlassToggle ? overlayGlassToggle.checked : true,
-        overlayBarRadius: getVal('overlay-radius-num') || 16,
-        overlayShowOutline: overlayOutlineToggle ? overlayOutlineToggle.checked : true,
-        overlayTextShadow: overlayShadowToggle ? overlayShadowToggle.checked : true,
-        overlayShadowStrength: getVal('overlay-shadow-strength-num') ?? 0.65,
-        overlayShowSpectrum: overlaySpectrumToggle ? overlaySpectrumToggle.checked : true,
-        overlaySpectrumStyle: overlaySpectrumStyleSelect ? overlaySpectrumStyleSelect.value : 'pill',
-        overlaySpectrumGain: getVal('overlay-spectrum-gain-num') || 1.35,
-        overlaySpectrumColor: overlaySpectrumColor ? overlaySpectrumColor.value : '#ffffff',
-        overlayShowControls: overlayControlsToggle ? overlayControlsToggle.checked : true,
-        overlayPrevNext: overlayPrevNextToggle ? overlayPrevNextToggle.checked : true,
-        overlayClickThrough: overlayClickThroughToggle ? overlayClickThroughToggle.checked : false,
+        overlay: readOverlayConfig(),
         lgBlur: getVal('lg-blur-num'),
         lgRefract: getVal('lg-refract-num'),
         lgChroma: getVal('lg-chroma-num'),
@@ -2504,6 +2518,7 @@
     document.getElementById(numId).value = val;
   }
 
+  let booted = false;
   function applySettings(cfg) {
     if (!cfg) return;
 
@@ -2564,47 +2579,16 @@
       setPair('lyric-dof-slider', 'lyric-dof-num', u.lyricDof);
       if (u.lyricWordAnim !== undefined) lyricWordAnimToggle.checked = u.lyricWordAnim;
       if (u.lyricOffset !== undefined) {
-        lyricOffsetSec = u.lyricOffset;
-        lyricOffsetVal.textContent = `${lyricOffsetSec >= 0 ? '+' : ''}${lyricOffsetSec.toFixed(1)}s`;
+        setLyricOffset(u.lyricOffset);
       }
       if (u.mediaScope && mediaScopeSelect) {
         syncMediaScopeOptions([], u.mediaScope);
         mediaScopeSelect.value = u.mediaScope;
         fetch(`${BRIDGE_MEDIA_URL}/api/control?cmd=scope&val=${encodeURIComponent(u.mediaScope)}`).catch(() => {});
       }
-      if (u.overlayPos && overlayPosSelect) overlayPosSelect.value = u.overlayPos;
-      setPair('overlay-width-slider', 'overlay-width-num', u.overlayWidth);
-      setPair('overlay-scale-slider', 'overlay-scale-num', u.overlayScale);
-      setPair('overlay-opacity-slider', 'overlay-opacity-num', u.overlayOpacity);
-      setPair('overlay-bg-opacity-slider', 'overlay-bg-opacity-num', u.overlayBgOpacity);
-      if (u.overlayBgColor && overlayBgColor) overlayBgColor.value = u.overlayBgColor;
-      if (u.overlayOutlineColor && overlayOutlineColor) overlayOutlineColor.value = u.overlayOutlineColor;
-      if (u.overlayTextColor && overlayTextColor) overlayTextColor.value = u.overlayTextColor;
-      if (u.overlayActiveColor && overlayActiveColor) overlayActiveColor.value = u.overlayActiveColor;
-      if (u.overlayDofBlur !== undefined && overlayDofToggle) overlayDofToggle.checked = u.overlayDofBlur;
-      if (u.overlayLyricsStyle && overlayStyleSelect) overlayStyleSelect.value = u.overlayLyricsStyle;
-      if (u.overlayShowBg !== undefined && overlayBgToggle) overlayBgToggle.checked = u.overlayShowBg;
-      if (u.overlayGlassEffect !== undefined && overlayGlassToggle) {
-        overlayGlassToggle.checked = u.overlayGlassEffect;
-      }
-      setPair('overlay-radius-slider', 'overlay-radius-num', u.overlayBarRadius);
-      if (u.overlayShowOutline !== undefined && overlayOutlineToggle) overlayOutlineToggle.checked = u.overlayShowOutline;
-      if (u.overlayTextShadow !== undefined && overlayShadowToggle) overlayShadowToggle.checked = u.overlayTextShadow;
-      setPair('overlay-shadow-strength-slider', 'overlay-shadow-strength-num', u.overlayShadowStrength);
-      if (u.overlayShowSpectrum !== undefined && overlaySpectrumToggle) {
-        overlaySpectrumToggle.checked = u.overlayShowSpectrum;
-      }
-      if (u.overlaySpectrumStyle && overlaySpectrumStyleSelect) {
-        overlaySpectrumStyleSelect.value = u.overlaySpectrumStyle;
-      }
-      setPair('overlay-spectrum-gain-slider', 'overlay-spectrum-gain-num', u.overlaySpectrumGain);
-      if (u.overlaySpectrumColor && overlaySpectrumColor) overlaySpectrumColor.value = u.overlaySpectrumColor;
-      if (u.overlayShowControls !== undefined && overlayControlsToggle) overlayControlsToggle.checked = u.overlayShowControls;
-      if (u.overlayPrevNext !== undefined && overlayPrevNextToggle) {
-        overlayPrevNextToggle.checked = u.overlayPrevNext;
-      }
-      if (u.overlayClickThrough !== undefined && overlayClickThroughToggle) {
-        overlayClickThroughToggle.checked = u.overlayClickThrough;
+      if (booted) {
+        writeOverlayConfig(overlayConfigFromSettings(u));
+        pushOverlayConfig();
       }
       updateLyricAppearanceVars();
       setPair('lg-blur-slider', 'lg-blur-num', u.lgBlur);
@@ -2793,7 +2777,6 @@
     applySettings(targetCfg);
     setActivePresetName('Default Beta 2');
     saveLastActiveState();
-    pushOverlayState(true);
     renderPresetList();
     showPresetFeedback('"Default Beta 2" diterapkan.');
   }
@@ -2991,9 +2974,24 @@
   bgFileInput.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => loadCustomBgImage(ev.target.result);
-    reader.readAsDataURL(file);
+    // Shrink to screen size first: full-size photos do not fit into localStorage.
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, 1920 / Math.max(img.naturalWidth, img.naturalHeight));
+      const cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.round(img.naturalWidth * k));
+      cv.height = Math.max(1, Math.round(img.naturalHeight * k));
+      cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      URL.revokeObjectURL(objectUrl);
+      loadCustomBgImage(cv.toDataURL('image/jpeg', 0.86));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      showPresetFeedback('File gambar tidak bisa dibaca.');
+    };
+    img.src = objectUrl;
+    e.target.value = '';
   });
 
   btnBgClear.addEventListener('click', () => {
@@ -3008,6 +3006,7 @@
     const idx = parseInt(e.target.value, 10);
     if (!Number.isNaN(idx) && lyricsCandidates[idx]) {
       applyLyricsCandidate(lyricsCandidates[idx]);
+      sendLyricsToOverlay();
     }
   });
 
@@ -3072,37 +3071,12 @@
       saveLastActiveState();
     });
   }
-  [
-    overlayPosSelect,
-    overlayStyleSelect,
-    overlayAnimSelect,
-    overlayRealBlurToggle,
-    overlayLyricsBgToggle,
-    overlayGlassToggle,
-    overlaySpectrumToggle,
-    overlaySpectrumStyleSelect,
-    overlayDofToggle,
-    overlayPrevNextToggle,
-    overlayClickThroughToggle,
-    overlayBgToggle,
-    overlayOutlineToggle,
-    overlayShadowToggle,
-    overlayControlsToggle,
-  ].forEach((el) => {
-    if (el) {
-      el.addEventListener('change', () => {
-        pushOverlayState(true);
-        saveLastActiveState();
-      });
-    }
-  });
-  [overlayBgColor, overlayOutlineColor, overlayTextColor, overlayActiveColor, overlaySpectrumColor].forEach((el) => {
-    if (el) {
-      el.addEventListener('input', () => {
-        pushOverlayState(true);
-        saveLastActiveState();
-      });
-    }
+  Object.values(OVERLAY_FIELDS).forEach(([id]) => {
+    if (id.endsWith('-num')) return; // handled by setupPairedControls
+    document.getElementById(id).addEventListener('input', () => {
+      pushOverlayConfig();
+      saveLastActiveState();
+    });
   });
   if (btnClickThroughHotkey) {
     let listeningHotkey = false;
@@ -3124,20 +3098,22 @@
       if (e.ctrlKey) parts.push('Ctrl');
       if (e.altKey) parts.push('Alt');
       if (e.shiftKey) parts.push('Shift');
-      const k = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+      const k = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toUpperCase() : e.key;
+      // A bare letter would toggle click-through on every key press inside the game.
+      if (parts.length === 0 && !/^F\d+$/.test(k)) {
+        btnClickThroughHotkey.textContent = 'Tambah Ctrl/Alt/Shift, atau F1-F24';
+        return;
+      }
       parts.push(k);
       clickThroughHotkey = parts.join('+');
-      localStorage.setItem('cobra_clickthrough_hotkey_v1', clickThroughHotkey);
       listeningHotkey = false;
       syncClickThroughHotkeyUi();
-      pushOverlayState(true);
-      saveLastActiveState();
+      pushOverlayConfig({ clickThroughHotkey });
     }, true);
   }
   if (btnOverlayResetPos) {
     btnOverlayResetPos.addEventListener('click', () => {
-      overlayResetPosToken += 1;
-      pushOverlayState(true);
+      pushOverlayConfig({ resetPosToken: Date.now() });
     });
   }
   const OVERLAY_PRESETS_STORAGE_KEY = 'cobra_overlay_presets_v1';
@@ -3156,41 +3132,6 @@
       if (overlayPresetFeedback) overlayPresetFeedback.textContent = '';
     }, 2400);
   }
-
-  const LOCKED_DEFAULT_OVERLAY_CONFIG = Object.freeze({
-    pos: 'top',
-    barWidth: 460,
-    scale: 1.15,
-    opacity: 0.95,
-    lyricsStyle: 'cinema',
-    animStyle: 'cobra',
-    dofBlur: true,
-    showBg: true,
-    glassEffect: true,
-    realBlur: true,
-    blurRadius: 10,
-    barRadius: 16,
-    bgColor: '#0f1014',
-    bgOpacity: 0.68,
-    showOutline: true,
-    outlineColor: '#ffffff',
-    textColor: '#ffffff',
-    activeColor: '#7dd3fc',
-    textShadow: true,
-    shadowStrength: 0.65,
-    textGlow: false,
-    textOutline: false,
-    showSpectrum: true,
-    spectrumStyle: 'pill',
-    spectrumBars: 7,
-    spectrumGain: 1.35,
-    spectrumColor: '#ffffff',
-    lyricsBg: false,
-    lyricsBgOpacity: 0.45,
-    showControls: true,
-    showPrevNext: true,
-    clickThrough: false,
-  });
 
   const DEFAULT_OVERLAY_TEMPLATES = [
     {
@@ -3324,54 +3265,8 @@
   }
 
   function applyOverlayPresetConfig(p) {
-    if (!p || typeof p !== 'object') return;
-    if (p.pos && overlayPosSelect) overlayPosSelect.value = p.pos;
-    if (p.barWidth !== undefined) setPair('overlay-width-slider', 'overlay-width-num', p.barWidth);
-    if (p.scale !== undefined) setPair('overlay-scale-slider', 'overlay-scale-num', p.scale);
-    if (p.opacity !== undefined) setPair('overlay-opacity-slider', 'overlay-opacity-num', p.opacity);
-    if (p.lyricsStyle && overlayStyleSelect) overlayStyleSelect.value = p.lyricsStyle;
-    if (p.animStyle && overlayAnimSelect) overlayAnimSelect.value = p.animStyle;
-    if (p.dofBlur !== undefined && overlayDofToggle) overlayDofToggle.checked = p.dofBlur;
-    const glowEl = document.getElementById('overlay-glow-toggle');
-    const txtOlEl = document.getElementById('overlay-text-outline-toggle');
-    if (p.textGlow !== undefined && glowEl) glowEl.checked = p.textGlow;
-    if (p.textOutline !== undefined && txtOlEl) txtOlEl.checked = p.textOutline;
-    if (p.shadowStrength !== undefined && document.getElementById('overlay-shadow-strength-slider')) {
-      setPair('overlay-shadow-strength-slider', 'overlay-shadow-strength-num', p.shadowStrength);
-    }
-    if (p.showBg !== undefined && overlayBgToggle) overlayBgToggle.checked = p.showBg;
-    if (p.glassEffect !== undefined && overlayGlassToggle) overlayGlassToggle.checked = p.glassEffect;
-    if (p.realBlur !== undefined && overlayRealBlurToggle) overlayRealBlurToggle.checked = p.realBlur;
-    if (p.blurRadius !== undefined && document.getElementById('overlay-blur-radius-slider')) {
-      setPair('overlay-blur-radius-slider', 'overlay-blur-radius-num', p.blurRadius);
-    }
-    if (p.barRadius !== undefined && document.getElementById('overlay-radius-slider')) {
-      setPair('overlay-radius-slider', 'overlay-radius-num', p.barRadius);
-    }
-    if (p.bgColor && overlayBgColor) overlayBgColor.value = p.bgColor;
-    if (p.bgOpacity !== undefined) setPair('overlay-bg-opacity-slider', 'overlay-bg-opacity-num', p.bgOpacity);
-    if (p.showOutline !== undefined && overlayOutlineToggle) overlayOutlineToggle.checked = p.showOutline;
-    if (p.outlineColor && overlayOutlineColor) overlayOutlineColor.value = p.outlineColor;
-    if (p.textColor && overlayTextColor) overlayTextColor.value = p.textColor;
-    if (p.activeColor && overlayActiveColor) overlayActiveColor.value = p.activeColor;
-    if (p.textShadow !== undefined && overlayShadowToggle) overlayShadowToggle.checked = p.textShadow;
-    if (p.showSpectrum !== undefined && overlaySpectrumToggle) overlaySpectrumToggle.checked = p.showSpectrum;
-    if (p.spectrumStyle && overlaySpectrumStyleSelect) overlaySpectrumStyleSelect.value = p.spectrumStyle;
-    if (p.spectrumBars !== undefined && document.getElementById('overlay-spectrum-bars-slider')) {
-      setPair('overlay-spectrum-bars-slider', 'overlay-spectrum-bars-num', p.spectrumBars);
-    }
-    if (p.spectrumGain !== undefined && document.getElementById('overlay-spectrum-gain-slider')) {
-      setPair('overlay-spectrum-gain-slider', 'overlay-spectrum-gain-num', p.spectrumGain);
-    }
-    if (p.lyricsBg !== undefined && overlayLyricsBgToggle) overlayLyricsBgToggle.checked = p.lyricsBg;
-    if (p.lyricsBgOpacity !== undefined && document.getElementById('overlay-lyrics-bg-opacity-slider')) {
-      setPair('overlay-lyrics-bg-opacity-slider', 'overlay-lyrics-bg-opacity-num', p.lyricsBgOpacity);
-    }
-    if (p.spectrumColor && overlaySpectrumColor) overlaySpectrumColor.value = p.spectrumColor;
-    if (p.showControls !== undefined && overlayControlsToggle) overlayControlsToggle.checked = p.showControls;
-    if (p.showPrevNext !== undefined && overlayPrevNextToggle) overlayPrevNextToggle.checked = p.showPrevNext;
-    if (p.clickThrough !== undefined && overlayClickThroughToggle) overlayClickThroughToggle.checked = p.clickThrough;
-    pushOverlayState(true);
+    writeOverlayConfig(p);
+    pushOverlayConfig();
     saveLastActiveState();
   }
 
@@ -3390,7 +3285,7 @@
     defaultApplyBtn.title = 'Preset default terkunci (tidak dapat diubah atau dihapus)';
     defaultApplyBtn.addEventListener('click', () => {
       activeOverlayPresetName = 'Default (Cobra)';
-      applyOverlayPresetConfig(LOCKED_DEFAULT_OVERLAY_CONFIG);
+      applyOverlayPresetConfig(OVERLAY_DEFAULTS);
       renderCustomOverlayPresets();
       showOverlayPresetFeedback('Diterapkan: Default (Cobra)');
     });
@@ -3429,7 +3324,7 @@
       updateBtn.addEventListener('click', () => {
         const cur = loadCustomOverlayPresets();
         if (!cur[idx]) return;
-        cur[idx].config = buildOverlayConfigPayload();
+        cur[idx].config = readOverlayConfig();
         saveCustomOverlayPresets(cur);
         activeOverlayPresetName = cur[idx].name;
         renderCustomOverlayPresets();
@@ -3480,8 +3375,8 @@
   if (btnOverlayApplyDefault) {
     btnOverlayApplyDefault.addEventListener('click', () => {
       activeOverlayPresetName = 'Default (Cobra)';
-      overlayResetPosToken += 1;
-      applyOverlayPresetConfig(LOCKED_DEFAULT_OVERLAY_CONFIG);
+      pushOverlayConfig({ resetPosToken: Date.now() });
+      applyOverlayPresetConfig(OVERLAY_DEFAULTS);
       renderCustomOverlayPresets();
       showOverlayPresetFeedback('Default Overlay diterapkan (Terkunci)');
     });
@@ -3496,7 +3391,7 @@
         return;
       }
       const list = loadCustomOverlayPresets();
-      const cfg = buildOverlayConfigPayload();
+      const cfg = readOverlayConfig();
       const existingIdx = list.findIndex((x) => x.name.toLowerCase() === name.toLowerCase());
       if (existingIdx >= 0) {
         list[existingIdx].name = name;
@@ -3710,14 +3605,10 @@
   btnLyricsCinemaToggle.addEventListener('click', () => {
     cinemaLyricsToggle.checked = !cinemaLyricsToggle.checked;
   });
-  btnLyricOffsetMinus.addEventListener('click', () => {
-    lyricOffsetSec = Number((lyricOffsetSec - 0.5).toFixed(1));
-    lyricOffsetVal.textContent = `${lyricOffsetSec >= 0 ? '+' : ''}${lyricOffsetSec.toFixed(1)}s`;
-  });
-  btnLyricOffsetPlus.addEventListener('click', () => {
-    lyricOffsetSec = Number((lyricOffsetSec + 0.5).toFixed(1));
-    lyricOffsetVal.textContent = `${lyricOffsetSec >= 0 ? '+' : ''}${lyricOffsetSec.toFixed(1)}s`;
-  });
+  // Click: 0.5 s, Shift+click: 0.1 s, click the number: reset.
+  btnLyricOffsetMinus.addEventListener('click', (e) => setLyricOffset(lyricOffsetSec - (e.shiftKey ? 0.1 : 0.5)));
+  btnLyricOffsetPlus.addEventListener('click', (e) => setLyricOffset(lyricOffsetSec + (e.shiftKey ? 0.1 : 0.5)));
+  lyricOffsetVal.addEventListener('click', () => setLyricOffset(0));
   btnLyricsSearch.addEventListener('click', () => {
     const q = lyricsQueryInput.value.trim();
     if (q) fetchLyricsForTrack(q, '', currentMedia.duration, true);
@@ -3847,18 +3738,10 @@
     }
   });
 
-  // Auto-save triggers on discrete controls
-  [
-    modeSelect, colorSelect, bgSelect, bgTintColor, uiThemeSelect, rulerPosSelect,
-    peakToggle, rgbBeatToggle, particlesToggle, mirrorToggle, rulerToggle,
-    wiggleToggle, beatZoomToggle, canvasTitleToggle, cinemaLyricsToggle,
-    customColorToggle, ecoModeToggle, lyricWordAnimToggle,
-  ].forEach((ctrl) => {
-    if (ctrl) {
-      ctrl.addEventListener('change', () => {
-        saveLastActiveState();
-      });
-    }
+  // Auto-save after any interaction with the panels. Listing controls one by one missed about a
+  // dozen of them (offset, swatches, accent, theme buttons, ...).
+  [studioPanel, lyricsPanel, hud].forEach((panel) => {
+    ['change', 'click'].forEach((type) => panel.addEventListener(type, () => saveLastActiveState()));
   });
 
   // Save state immediately on unload / tab close / app exit
@@ -3883,6 +3766,7 @@
     saveLastActiveState();
   }
 
+  booted = true;
   buildSwatches();
   updateGradientPreview();
   renderPresetList();
@@ -3897,6 +3781,10 @@
   // Start Media/Lyrics polling (200ms) + Auto WASAPI Audio Bridge (no blocking popup)
   pollMediaSession();
   setInterval(pollMediaSession, 200);
+  // Keeps the backend alive while Studio is only minimized (it exits after 10 unused minutes).
+  setInterval(() => {
+    if (appHibernated) fetch(`${BRIDGE_MEDIA_URL}/api/overlay-state`, { cache: 'no-store' }).catch(() => {});
+  }, 60000);
   toggleGameOverlay('status');
 
   async function bootAutoAudio() {

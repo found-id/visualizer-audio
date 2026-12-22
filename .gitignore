@@ -18,3 +18,4 @@ $RECYCLE.BIN/
 # Runtime state (changes every song / every settings tweak)
 .overlay-config.json
 .overlay-cover.rgba
+.overlay-pos

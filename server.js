@@ -53,20 +53,8 @@ function setLyricsCache(key, value) {
 }
 
 // Live state for standalone transparent game lyrics overlay
+const OVERLAY_CONFIG_FILE = path.join(__dirname, '.overlay-config.json');
 let overlayState = {
-  active: false,
-  playing: false,
-  loading: false,
-  trackKey: '',
-  title: '',
-  artist: '',
-  prev: '',
-  curr: '♪ Menunggu musik...',
-  next: '',
-  words: [], // [{ text, state: 0|1|2 }]
-  progress: 0,
-  updatedAt: 0,
-  fromClient: false,
   config: {
     pos: 'top', // 'top' | 'bottom' | 'center'
     barWidth: 460,
@@ -102,13 +90,25 @@ let overlayState = {
     lyricsBgMode: 'feather',
     lyricsBgOpacity: 0.45,
     showControls: true,
+    autoHideBar: false,
+    showProgress: true,
+    maxFps: 60,
     resetPosToken: 0,
   },
 };
+try {
+  Object.assign(overlayState.config, JSON.parse(fs.readFileSync(OVERLAY_CONFIG_FILE, 'utf8')));
+} catch (_) {}
+
+function saveOverlayConfig() {
+  fs.writeFile(OVERLAY_CONFIG_FILE, JSON.stringify(overlayState.config, null, 2), () => {});
+}
 
 let serverLyricsState = {
   trackKey: '',
   fetching: false,
+  version: 0, // changes with `lines`, so the overlay downloads them once per song
+  navUntil: 0, // until when a pending next/prev is shown as loading
   lines: [], // [{ time, endTime, text, words?: [{text, start, end}] }]
   offsetSec: 0,
 };
@@ -192,17 +192,9 @@ function startSmtcWorker() {
               updatedAt: Date.now(),
             };
             if (parsed.trackKey && parsed.trackKey !== prevTrackKey) {
-              overlayState.trackKey = parsed.trackKey;
-              overlayState.title = parsed.title || '';
-              overlayState.artist = parsed.artist || '';
-              overlayState.prev = '';
-              overlayState.curr = 'Memuat lirik...';
-              overlayState.next = '';
-              overlayState.words = [];
-              overlayState.loading = true;
-              overlayState.fromClient = false;
+              serverLyricsState.navUntil = 0;
               if (isOverlayRunning()) {
-                syncServerOverlayFallback().catch(() => {});
+                ensureOverlayLyrics();
               }
             }
           } else {
@@ -271,7 +263,8 @@ function normalizeText(s) {
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -849,76 +842,27 @@ function stopOverlayProcess() {
 }
 
 // Keep autonomous server lyrics synced when main UI isn't pushing overlay state
-async function syncServerOverlayFallback() {
-  if (!isOverlayRunning()) return;
-  if (!latestMedia.active || !latestMedia.title) return;
-  if (overlayState.fromClient && (Date.now() - overlayState.updatedAt < 1800 || Date.now() - lastStudioHeartbeatAt < 3500)) return;
+function setOverlayLyrics(lines) {
+  serverLyricsState.lines = lines;
+  serverLyricsState.version += 1;
+}
 
-  if (serverLyricsState.trackKey !== latestMedia.trackKey && !serverLyricsState.fetching) {
-    serverLyricsState.trackKey = latestMedia.trackKey;
-    serverLyricsState.fetching = true;
-    serverLyricsState.lines = [];
-    overlayState.trackKey = latestMedia.trackKey;
-    overlayState.prev = '';
-    overlayState.curr = 'Memuat lirik...';
-    overlayState.next = '';
-    overlayState.words = [];
-    overlayState.loading = true;
-    findBestLyrics(latestMedia.title, latestMedia.artist, latestMedia.duration, false, latestMedia.album)
-      .then((res) => {
-        if (serverLyricsState.trackKey !== latestMedia.trackKey) return;
-        if (res && res.found && Array.isArray(res.parsedLines)) {
-          serverLyricsState.lines = res.parsedLines;
-        }
-      })
-      .finally(() => {
-        serverLyricsState.fetching = false;
-        overlayState.loading = false;
-      });
-  }
-
-  let livePos = latestMedia.position;
-  if (latestMedia.status === 'Playing') {
-    livePos += (Date.now() - latestMedia.updatedAt) / 1000;
-  }
-  const t = livePos + (serverLyricsState.offsetSec || 0);
-  const lines = serverLyricsState.lines;
-  let idx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].time <= t) idx = i;
-    else break;
-  }
-
-  overlayState.active = true;
-  overlayState.playing = latestMedia.status === 'Playing';
-  overlayState.trackKey = latestMedia.trackKey;
-  overlayState.title = latestMedia.title;
-  overlayState.artist = latestMedia.artist;
-  overlayState.prev = idx > 0 ? lines[idx - 1].text : '';
-  overlayState.curr = idx >= 0 ? lines[idx].text : lines.length > 0 ? '♪ ...' : `${latestMedia.title}`;
-  overlayState.next = idx + 1 < lines.length ? lines[idx + 1].text : '';
-
-  if (idx >= 0) {
-    const line = lines[idx];
-    if (Array.isArray(line.words) && line.words.length > 0) {
-      overlayState.words = line.words.map((w) => ({
-        text: w.text,
-        state: t >= w.end ? 1 : t >= w.start ? 2 : 0,
-      }));
-    } else {
-      const splitWords = line.text.split(/\s+/).filter(Boolean);
-      const nextT = line.endTime || line.time + 3.5;
-      const activeDur = Math.max(0.9, Math.min(nextT - line.time, splitWords.length * 0.42 + 0.6));
-      const prog = Math.max(0, Math.min(0.999, (t - line.time) / activeDur));
-      const wIdx = Math.floor(prog * splitWords.length);
-      overlayState.words = splitWords.map((w, wi) => ({
-        text: w,
-        state: wi < wIdx ? 1 : wi === wIdx ? 2 : 0,
-      }));
-    }
-  } else {
-    overlayState.words = [];
-  }
+function ensureOverlayLyrics() {
+  const { trackKey, title, artist, album, duration, active } = latestMedia;
+  if (!isOverlayRunning() || !active || !title || serverLyricsState.trackKey === trackKey) return;
+  serverLyricsState.trackKey = trackKey;
+  serverLyricsState.fetching = true;
+  setOverlayLyrics([]);
+  const done = (lines) => {
+    // The song may have changed, or Studio may have chosen lyrics, while this was loading.
+    if (serverLyricsState.trackKey !== trackKey || !serverLyricsState.fetching) return;
+    serverLyricsState.fetching = false;
+    setOverlayLyrics(lines);
+  };
+  findBestLyrics(title, artist, duration, false, album).then(
+    (res) => done((res && res.found && res.parsedLines) || []),
+    () => done([])
+  );
 }
 
 const MIME_TYPES = {
@@ -1095,23 +1039,15 @@ async function handleRequest(req, res) {
     let ok = false;
     if (cmd === 'scope' && val) {
       mediaScope = val;
-      overlayState.prev = '';
-      overlayState.curr = 'Memuat lirik...';
-      overlayState.next = '';
-      overlayState.words = [];
-      overlayState.loading = true;
       ok = sendSmtcCommand(`scope:${val}`);
     } else if (['playpause', 'play', 'pause', 'next', 'prev', 'refresh'].includes(cmd)) {
       if (cmd === 'next' || cmd === 'prev') {
-        overlayState.prev = '';
-        overlayState.curr = 'Memuat lirik...';
-        overlayState.next = '';
-        overlayState.words = [];
-        overlayState.loading = true;
+        serverLyricsState.navUntil = Date.now() + 1500;
       }
       ok = sendSmtcCommand(cmd);
-    } else if (cmd === 'toggle_clickthrough') {
-      overlayState.config.clickThrough = !overlayState.config.clickThrough;
+    } else if (cmd === 'toggle_clickthrough' || cmd === 'set_clickthrough') {
+      overlayState.config.clickThrough = cmd === 'set_clickthrough' ? val === '1' : !overlayState.config.clickThrough;
+      saveOverlayConfig();
       ok = true;
     } else if (cmd === 'skip_ad') {
       ytAdState.skipRequested = true;
@@ -1169,14 +1105,15 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (pathname.endsWith('/api/overlay-state')) {
+  if (pathname.endsWith('/api/overlay-state') || pathname.endsWith('/api/overlay-lyrics')) {
+    const isLyricsPost = pathname.endsWith('/api/overlay-lyrics');
     if (req.method === 'POST') {
       let body = '';
       let aborted = false;
       req.on('data', (c) => {
         if (aborted) return;
         body += c;
-        if (body.length > 262144) {
+        if (body.length > 2097152) {
           aborted = true;
           res.writeHead(413, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
@@ -1195,29 +1132,15 @@ async function handleRequest(req, res) {
           const p = JSON.parse(body || '{}');
           if (p.config && typeof p.config === 'object') {
             overlayState.config = { ...overlayState.config, ...p.config };
+            saveOverlayConfig();
           }
           if (typeof p.offsetSec === 'number') {
             serverLyricsState.offsetSec = p.offsetSec;
           }
-          if (p.curr !== undefined) {
-            const staleTrack =
-              Boolean(p.trackKey) &&
-              Boolean(latestMedia.trackKey) &&
-              p.trackKey !== latestMedia.trackKey;
-            if (!staleTrack) {
-              overlayState.active = Boolean(p.active);
-              overlayState.playing = Boolean(p.playing);
-              overlayState.loading = Boolean(p.loading);
-              overlayState.trackKey = p.trackKey || latestMedia.trackKey || '';
-              overlayState.title = p.title || '';
-              overlayState.artist = p.artist || '';
-              overlayState.prev = p.prev || '';
-              overlayState.curr = p.curr || '';
-              overlayState.next = p.next || '';
-              overlayState.words = Array.isArray(p.words) ? p.words : [];
-              overlayState.fromClient = true;
-              overlayState.updatedAt = Date.now();
-            }
+          if (isLyricsPost && Array.isArray(p.lines) && p.trackKey === latestMedia.trackKey) {
+            serverLyricsState.trackKey = p.trackKey;
+            serverLyricsState.fetching = false;
+            setOverlayLyrics(p.lines);
           }
         } catch (_) {}
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1225,9 +1148,10 @@ async function handleRequest(req, res) {
       });
       return;
     }
-    await syncServerOverlayFallback();
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ...overlayState, running: isOverlayRunning() }));
+    res.end(
+      JSON.stringify(isLyricsPost ? serverLyricsState.lines : { config: overlayState.config, running: isOverlayRunning() })
+    );
     return;
   }
 
@@ -1335,29 +1259,25 @@ async function handleRequest(req, res) {
   }
 
   if (pathname.endsWith('/api/overlay-feed')) {
-    await syncServerOverlayFallback();
+    ensureOverlayLyrics();
     const cleanLine = (s) => String(s || '').replace(/[\r\n\t]+/g, ' ').trim();
-    const wordsEncoded = (overlayState.words || [])
-      .map((w) => `${cleanLine(w.text).replace(/\x1f/g, '')}\x1f${w.state || 0}`)
-      .join('\t');
     const cfg = overlayState.config;
-    // Always use latestMedia (SMTC) as authoritative source for title/artist/playing to prevent track flicker
-    const authActive = latestMedia.active || overlayState.active;
-    const authPlaying = latestMedia.active ? latestMedia.status === 'Playing' : overlayState.playing;
-    const authTitle = latestMedia.active && latestMedia.title ? latestMedia.title : overlayState.title;
-    const authArtist = latestMedia.active && latestMedia.artist ? latestMedia.artist : overlayState.artist;
-    const isLoading = Boolean(overlayState.loading || serverLyricsState.fetching);
+    const { active, duration = 0 } = latestMedia;
+    const playing = active && latestMedia.status === 'Playing';
+    let livePos = (latestMedia.position || 0) + (playing ? (Date.now() - latestMedia.updatedAt) / 1000 : 0);
+    if (duration > 0) livePos = Math.min(livePos, duration);
+    const loading = active && (serverLyricsState.fetching || serverLyricsState.navUntil > Date.now());
     const payload = [
-      `active=${authActive ? 1 : 0}`,
-      `playing=${authPlaying ? 1 : 0}`,
-      `loading=${isLoading ? 1 : 0}`,
-      `title=${cleanLine(authTitle)}`,
-      `artist=${cleanLine(authArtist)}`,
+      `active=${active ? 1 : 0}`,
+      `playing=${playing ? 1 : 0}`,
+      `loading=${loading ? 1 : 0}`,
+      `title=${cleanLine(latestMedia.title)}`,
+      `artist=${cleanLine(latestMedia.artist)}`,
       `cover_version=${latestMedia.cover && latestMedia.coverVersion ? latestMedia.coverVersion : 0}`,
-      `prev=${cleanLine(overlayState.prev)}`,
-      `curr=${cleanLine(overlayState.curr)}`,
-      `next=${cleanLine(overlayState.next)}`,
-      `words=${wordsEncoded}`,
+      `pos_ms=${Math.round(livePos * 1000)}`,
+      `dur_ms=${Math.round(duration * 1000)}`,
+      `offset_ms=${Math.round((serverLyricsState.offsetSec || 0) * 1000)}`,
+      `lyrics_version=${serverLyricsState.version}`,
       `pos=${cleanLine(cfg.pos || 'top')}`,
       `bar_w=${Math.round(Number(cfg.barWidth || 460))}`,
       `scale=${Number(cfg.scale || 1.15).toFixed(2)}`,
@@ -1392,6 +1312,9 @@ async function handleRequest(req, res) {
       `lyrics_bg_mode=${cleanLine(cfg.lyricsBgMode || 'feather')}`,
       `lyrics_bg_opacity=${Number(cfg.lyricsBgOpacity ?? 0.45).toFixed(2)}`,
       `show_controls=${cfg.showControls !== false ? 1 : 0}`,
+      `auto_hide_bar=${cfg.autoHideBar === true ? 1 : 0}`,
+      `show_progress=${cfg.showProgress !== false ? 1 : 0}`,
+      `max_fps=${Math.round(Number(cfg.maxFps || 60))}`,
       `reset_pos_token=${Number(cfg.resetPosToken || 0)}`,
       `ad_active=${Date.now() - ytAdState.updatedAt < 4500 && ytAdState.active ? 1 : 0}`,
       `ad_skippable=${Date.now() - ytAdState.updatedAt < 4500 && ytAdState.skippable ? 1 : 0}`,

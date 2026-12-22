@@ -432,7 +432,7 @@ body {
   appearance: none;
   border: none;
   background: transparent;
-  color: var(--ui-text-muted);
+  color: var(--ui-muted);
   font-size: 0.76rem;
   font-weight: 600;
   padding: 6px 8px;
@@ -518,7 +518,7 @@ body {
 
 .overlay-custom-preset-empty {
   font-size: 11px;
-  color: var(--ui-text-muted);
+  color: var(--ui-muted);
   text-align: center;
   padding: 4px 0;
 }

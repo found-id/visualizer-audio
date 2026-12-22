@@ -8,9 +8,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
@@ -185,13 +185,6 @@ impl Default for MediaState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OverlayWord {
-    text: String,
-    state: u8,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct OverlayConfig {
     pos: String,
@@ -228,6 +221,9 @@ struct OverlayConfig {
     lyrics_bg_mode: String,
     lyrics_bg_opacity: f64,
     show_controls: bool,
+    auto_hide_bar: bool,
+    show_progress: bool,
+    max_fps: u32,
     reset_pos_token: u64,
 }
 
@@ -268,51 +264,10 @@ impl Default for OverlayConfig {
             lyrics_bg_mode: "feather".into(),
             lyrics_bg_opacity: 0.45,
             show_controls: true,
+            auto_hide_bar: false,
+            show_progress: true,
+            max_fps: 60,
             reset_pos_token: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OverlayState {
-    active: bool,
-    playing: bool,
-    loading: bool,
-    track_key: String,
-    title: String,
-    artist: String,
-    prev: String,
-    curr: String,
-    curr2: String,
-    next: String,
-    words: Vec<OverlayWord>,
-    words2: Vec<OverlayWord>,
-    progress: f64,
-    updated_at: u64,
-    from_client: bool,
-    config: OverlayConfig,
-}
-
-impl Default for OverlayState {
-    fn default() -> Self {
-        Self {
-            active: false,
-            playing: false,
-            loading: false,
-            track_key: String::new(),
-            title: String::new(),
-            artist: String::new(),
-            prev: String::new(),
-            curr: "♪ Menunggu musik...".into(),
-            curr2: String::new(),
-            next: String::new(),
-            words: Vec::new(),
-            words2: Vec::new(),
-            progress: 0.0,
-            updated_at: 0,
-            from_client: false,
-            config: OverlayConfig::default(),
         }
     }
 }
@@ -353,11 +308,14 @@ struct LyricsCandidate {
     score: i32,
 }
 
+/// Lyrics shown by the overlay. `version` changes whenever `lines` does, so the overlay downloads
+/// them once per song and animates from its own clock.
 #[derive(Default)]
 struct ServerLyricsState {
     track_key: String,
     fetching: bool,
-    lines: Vec<LyricLine>,
+    version: u64,
+    lines: Arc<Vec<LyricLine>>,
     offset_sec: f64,
 }
 
@@ -393,12 +351,16 @@ impl LyricsCache {
 struct AppState {
     workspace: PathBuf,
     media: Mutex<MediaState>,
-    overlay: Mutex<OverlayState>,
+    overlay: Mutex<OverlayConfig>,
+    /// Until when a pending next/prev is shown as loading.
+    nav_until_ms: AtomicU64,
     server_lyrics: Mutex<ServerLyricsState>,
     lyrics_cache: Mutex<LyricsCache>,
     media_scope: Mutex<String>,
     cached_cover_rgba: Mutex<(u64, Vec<u8>)>,
     last_studio_heartbeat_ms: AtomicU64,
+    /// Last request from Studio or the overlay (not the browser extension).
+    last_request_ms: AtomicU64,
     audio_hibernated: AtomicBool,
     audio_proc: Mutex<Option<Child>>,
     overlay_proc: Mutex<Option<Child>>,
@@ -414,9 +376,10 @@ struct AppState {
 fn normalize_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_space = true;
-    for ch in s.chars() {
-        let c = ch.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() {
+    // Unicode aware: Japanese, Korean, Cyrillic... titles must not collapse to an empty string,
+    // which made every candidate score the same and picked wrong lyrics.
+    for c in s.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
             out.push(c);
             last_space = false;
         } else if !last_space {
@@ -749,6 +712,77 @@ fn extract_attr(attrs: &str, name: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// Collects the timed spans of one line. Background vocals and translations are skipped including
+/// their nested spans, and syllables ("beau" + "ti" + "ful") are joined back into one word.
+fn parse_ttml_words(inner: &str) -> Vec<LyricWord> {
+    let mut words: Vec<LyricWord> = Vec::new();
+    let mut skip_depth = 0usize;
+    let mut stack: Vec<Option<(f64, Option<f64>)>> = Vec::new();
+    let mut gap = true;
+    let mut any_space = false;
+    let mut glued: Vec<bool> = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        if let Some(tag_body) = rest.strip_prefix('<') {
+            let Some(gt) = tag_body.find('>') else { break };
+            let tag = &tag_body[..gt];
+            rest = &tag_body[gt + 1..];
+            if tag.starts_with("/span") {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                } else {
+                    stack.pop();
+                }
+            } else if tag.starts_with("span") && !tag.ends_with('/') {
+                if skip_depth > 0 || ["x-bg", "x-translation", "x-roman"].iter().any(|r| tag.contains(r)) {
+                    skip_depth += 1;
+                } else {
+                    let begin = extract_attr(tag, "begin").map(|b| parse_timestamp_sec(&b));
+                    stack.push(begin.map(|b| (b, extract_attr(tag, "end").map(|e| parse_timestamp_sec(&e)))));
+                }
+            } else if tag.starts_with("br") {
+                gap = true;
+            }
+            continue;
+        }
+        let end = rest.find('<').unwrap_or(rest.len());
+        let raw = decode_xml_entities(&rest[..end]);
+        rest = &rest[end..];
+        if skip_depth > 0 {
+            continue;
+        }
+        let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            gap |= !raw.is_empty();
+            any_space |= !raw.is_empty() && !words.is_empty();
+            continue;
+        }
+        if let Some(Some((ws, we))) = stack.last() {
+            let lead = raw.starts_with(char::is_whitespace);
+            any_space |= lead && !words.is_empty();
+            glued.push(!gap && !lead && !words.is_empty());
+            words.push(LyricWord { text, start: *ws, end: we.unwrap_or(ws + 0.35).max(ws + 0.08) });
+            gap = raw.ends_with(char::is_whitespace);
+            any_space |= gap;
+        }
+    }
+    // Files without any whitespace at all use one span per word, not per syllable.
+    if !any_space {
+        return words;
+    }
+    let mut out: Vec<LyricWord> = Vec::with_capacity(words.len());
+    for (w, g) in words.into_iter().zip(glued) {
+        match out.last_mut() {
+            Some(l) if g => {
+                l.text.push_str(&w.text);
+                l.end = l.end.max(w.end);
+            }
+            _ => out.push(w),
+        }
+    }
+    out
+}
+
 fn parse_ttml_to_lines(ttml: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     let mut search_from = 0usize;
@@ -773,42 +807,7 @@ fn parse_ttml_to_lines(ttml: &str) -> Vec<LyricLine> {
             .map(|e| parse_timestamp_sec(&e))
             .unwrap_or(start_time + 4.0);
 
-        let mut words = Vec::new();
-        let mut s_idx = 0usize;
-        while let Some(rel_sp) = inner[s_idx..].find("<span") {
-            let sp_start = s_idx + rel_sp;
-            let Some(sp_gt) = inner[sp_start..].find('>') else {
-                break;
-            };
-            let s_attrs = &inner[sp_start + 5..sp_start + sp_gt];
-            let s_body_start = sp_start + sp_gt + 1;
-            let Some(sp_end) = inner[s_body_start..].find("</span>") else {
-                break;
-            };
-            let s_inner = &inner[s_body_start..s_body_start + sp_end];
-            s_idx = s_body_start + sp_end + 7;
-
-            if s_attrs.contains("x-bg") {
-                continue;
-            }
-            if let Some(wb) = extract_attr(s_attrs, "begin") {
-                let raw_t = decode_xml_entities(&strip_xml_tags(s_inner))
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !raw_t.is_empty() {
-                    let ws = parse_timestamp_sec(&wb);
-                    let we = extract_attr(s_attrs, "end")
-                        .map(|e| parse_timestamp_sec(&e))
-                        .unwrap_or(ws + 0.35);
-                    words.push(LyricWord {
-                        text: raw_t,
-                        start: ws,
-                        end: we.max(ws + 0.08),
-                    });
-                }
-            }
-        }
+        let words = parse_ttml_words(inner);
 
         let text = if !words.is_empty() {
             words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
@@ -925,11 +924,11 @@ fn score_lyrics_candidate(c: &LyricsCandidate, meta: &TrackMeta, target_dur: f64
 }
 
 fn http_get_json(url: &str, extra_headers: &[(&str, &str)], timeout_ms: u64) -> Option<Value> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build();
-    let mut req = agent
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let mut req = AGENT
+        .get_or_init(|| ureq::AgentBuilder::new().max_idle_connections_per_host(3).build())
         .get(url)
+        .timeout(Duration::from_millis(timeout_ms))
         .set("User-Agent", "CobraAudio/3.0 (https://github.com/found-id/visualizer-audio)")
         .set("Accept", "application/json");
     for (k, v) in extra_headers {
@@ -1238,7 +1237,7 @@ fn fetch_kugou(meta: &TrackMeta, target_dur: f64) -> Vec<LyricsCandidate> {
 }
 
 fn find_best_lyrics(
-    state: &AppState,
+    state: &Arc<AppState>,
     title: &str,
     artist: &str,
     duration: f64,
@@ -1259,24 +1258,46 @@ fn find_best_lyrics(
         }
     }
 
-    let (mut boidu_cand, mut unison_cand, mut lrclib_list, mut kugou_list) =
-        (None, None, Vec::new(), Vec::new());
-    thread::scope(|s| {
-        s.spawn(|| boidu_cand = fetch_boidu_better_lyrics(&meta, duration));
-        s.spawn(|| unison_cand = fetch_unison(&meta, duration));
-        s.spawn(|| lrclib_list = fetch_lrclib(&meta, duration));
-        s.spawn(|| kugou_list = fetch_kugou(&meta, duration));
-    });
-
-    let mut all = Vec::new();
-    if let Some(b) = boidu_cand {
-        all.push(b);
+    // Ask every provider at once, but do not wait for the slowest one when the answer is already good.
+    let meta = Arc::new(meta);
+    let (tx, rx) = mpsc::channel::<Vec<LyricsCandidate>>();
+    type Provider = fn(&TrackMeta, f64) -> Vec<LyricsCandidate>;
+    let providers: [Provider; 4] = [
+        |m, d| fetch_boidu_better_lyrics(m, d).into_iter().collect(),
+        |m, d| fetch_unison(m, d).into_iter().collect(),
+        fetch_lrclib,
+        fetch_kugou,
+    ];
+    for f in providers {
+        let (tx, meta) = (tx.clone(), Arc::clone(&meta));
+        thread::spawn(move || {
+            let _ = tx.send(f(&meta, duration));
+        });
     }
-    if let Some(u) = unison_cand {
-        all.push(u);
+    drop(tx);
+    let mut all: Vec<LyricsCandidate> = Vec::new();
+    let mut good_since: Option<Instant> = None;
+    loop {
+        let wait = good_since.map_or(Duration::from_secs(12), |t| Duration::from_millis(1100).saturating_sub(t.elapsed()));
+        let Ok(batch) = rx.recv_timeout(wait) else { break };
+        all.extend(batch);
+        if force_fresh {
+            continue;
+        }
+        let best = |rich: bool| {
+            all.iter()
+                .filter(|c| c.synced && (c.rich_sync || !rich))
+                .map(|c| score_lyrics_candidate(c, &meta, duration))
+                .max()
+                .unwrap_or(0)
+        };
+        if best(true) >= 180 {
+            break;
+        }
+        if good_since.is_none() && best(false) >= 150 {
+            good_since = Some(Instant::now());
+        }
     }
-    all.extend(lrclib_list);
-    all.extend(kugou_list);
 
     if all.is_empty() && !meta.clean_artist.is_empty() {
         let ovh_url = format!(
@@ -1309,15 +1330,30 @@ fn find_best_lyrics(
         // the lyrics for this song until the app restarts.
         return json!({ "found": false, "candidates": [] });
     }
+    let output = rank_candidates(all.clone(), &meta, duration);
+    state.lyrics_cache.lock().unwrap().insert(cache_key.clone(), output.clone());
 
+    // Late answers still complete the list of alternatives for next time.
+    let state = Arc::clone(state);
+    thread::spawn(move || {
+        let late: Vec<_> = rx.into_iter().flatten().collect();
+        if !late.is_empty() {
+            all.extend(late);
+            let full = rank_candidates(all, &meta, duration);
+            state.lyrics_cache.lock().unwrap().insert(cache_key, full);
+        }
+    });
+    output
+}
+
+fn rank_candidates(mut all: Vec<LyricsCandidate>, meta: &TrackMeta, duration: f64) -> Value {
     for c in &mut all {
-        c.score = score_lyrics_candidate(c, &meta, duration);
+        c.score = score_lyrics_candidate(c, meta, duration);
     }
     all.sort_by(|a, b| b.score.cmp(&a.score));
     all.truncate(10);
-
     let best = &all[0];
-    let output = json!({
+    json!({
         "found": true,
         "synced": best.synced,
         "richSync": best.rich_sync,
@@ -1331,9 +1367,7 @@ fn find_best_lyrics(
         "parsedLines": best.parsed_lines,
         "plainLyrics": best.plain_lyrics,
         "candidates": all,
-    });
-    state.lyrics_cache.lock().unwrap().insert(cache_key, output.clone());
-    output
+    })
 }
 
 // --- Process Lifecycle ---
@@ -1435,177 +1469,46 @@ fn send_smtc_command(state: &AppState, cmd: &str) -> bool {
     false
 }
 
-fn sync_server_overlay_fallback(state: &Arc<AppState>) {
+fn set_overlay_lyrics(sl: &mut ServerLyricsState, lines: Vec<LyricLine>) {
+    sl.lines = Arc::new(lines);
+    sl.version += 1;
+}
+
+/// Makes sure the lyrics of the current song are loaded (or loading) while the overlay is open.
+fn ensure_overlay_lyrics(state: &Arc<AppState>) {
     if !is_overlay_running(state) {
         return;
     }
-    let media = state.media.lock().unwrap().clone();
-    if !media.active || media.title.is_empty() {
-        let mut ov = state.overlay.lock().unwrap();
-        ov.active = false;
-        ov.playing = false;
-        ov.prev.clear();
-        ov.curr = "♪ Menunggu musik...".into();
-        ov.curr2.clear();
-        ov.next.clear();
-        ov.words.clear();
-        ov.words2.clear();
-        ov.loading = false;
+    let (active, key, title, artist, album, duration) = {
+        let m = state.media.lock().unwrap();
+        (m.active, m.track_key.clone(), m.title.clone(), m.artist.clone(), m.album.clone(), m.duration)
+    };
+    if !active || title.is_empty() {
         return;
     }
-
-    let need_fetch = {
+    {
         let mut sl = state.server_lyrics.lock().unwrap();
-        if sl.track_key != media.track_key && !sl.fetching {
-            sl.track_key = media.track_key.clone();
-            sl.fetching = true;
-            sl.lines.clear();
-            true
-        } else {
-            false
+        if sl.track_key == key {
+            return;
         }
-    };
-
-    if need_fetch {
-        {
-            let mut ov = state.overlay.lock().unwrap();
-            ov.track_key = media.track_key.clone();
-            ov.prev.clear();
-            ov.curr = "Memuat lirik...".into();
-            ov.next.clear();
-            ov.words.clear();
-            ov.loading = true;
-        }
-        let st = Arc::clone(state);
-        let m_clone = media.clone();
-        thread::spawn(move || {
-            let res = find_best_lyrics(&st, &m_clone.title, &m_clone.artist, m_clone.duration, false, &m_clone.album);
-            let mut sl = st.server_lyrics.lock().unwrap();
-            if sl.track_key == m_clone.track_key {
-                if let Some(lines_val) = res.get("parsedLines") {
-                    if let Ok(lines) = serde_json::from_value::<Vec<LyricLine>>(lines_val.clone()) {
-                        sl.lines = lines;
-                    }
-                }
-            }
+        sl.track_key = key.clone();
+        sl.fetching = true;
+        set_overlay_lyrics(&mut sl, Vec::new());
+    }
+    let st = Arc::clone(state);
+    thread::spawn(move || {
+        let res = find_best_lyrics(&st, &title, &artist, duration, false, &album);
+        let lines = res
+            .get("parsedLines")
+            .and_then(|v| serde_json::from_value::<Vec<LyricLine>>(v.clone()).ok())
+            .unwrap_or_default();
+        let mut sl = st.server_lyrics.lock().unwrap();
+        // Ignore the answer when the song changed meanwhile, or Studio already chose lyrics.
+        if sl.track_key == key && sl.fetching {
             sl.fetching = false;
-            st.overlay.lock().unwrap().loading = false;
-        });
-    }
-
-    let mut live_pos = media.position;
-    if media.status == "Playing" {
-        live_pos += (now_ms().saturating_sub(media.updated_at_ms)) as f64 / 1000.0;
-    }
-    let (lines, offset_sec) = {
-        let sl = state.server_lyrics.lock().unwrap();
-        (sl.lines.clone(), sl.offset_sec)
-    };
-    let t = live_pos + offset_sec;
-    let mut idx: isize = -1;
-    for (i, line) in lines.iter().enumerate() {
-        if line.time <= t {
-            idx = i as isize;
-        } else {
-            break;
+            set_overlay_lyrics(&mut sl, lines);
         }
-    }
-
-    let mut ov = state.overlay.lock().unwrap();
-    ov.active = true;
-    ov.playing = media.status == "Playing";
-    ov.track_key = media.track_key.clone();
-    ov.title = media.title.clone();
-    ov.artist = media.artist.clone();
-    ov.prev = if idx > 0 {
-        lines[(idx - 1) as usize].text.clone()
-    } else {
-        String::new()
-    };
-    ov.curr = if idx >= 0 {
-        lines[idx as usize].text.clone()
-    } else if !lines.is_empty() {
-        "♪ ...".into()
-    } else {
-        media.title.clone()
-    };
-    ov.next = if idx >= 0 && ((idx + 1) as usize) < lines.len() {
-        lines[(idx + 1) as usize].text.clone()
-    } else {
-        String::new()
-    };
-
-    if idx >= 0 {
-        let line = &lines[idx as usize];
-        if let Some(ref ws) = line.words {
-            ov.words = ws
-                .iter()
-                .map(|w| OverlayWord {
-                    text: w.text.clone(),
-                    state: if t >= w.end { 1 } else if t >= w.start { 2 } else { 0 },
-                })
-                .collect();
-        } else {
-            let split: Vec<&str> = line.text.split_whitespace().collect();
-            let line_span = (line.end_time - line.time).max(0.8);
-            let active_dur = line_span
-                .min(split.len() as f64 * 0.42 + 0.6)
-                .max(0.9);
-            let raw_prog = (t - line.time) / active_dur;
-            if raw_prog >= 1.0 {
-                // Line finished: mark all words spoken so last word settles cleanly
-                ov.words = split
-                    .iter()
-                    .map(|w| OverlayWord {
-                        text: (*w).to_string(),
-                        state: 1,
-                    })
-                    .collect();
-            } else {
-                let prog = raw_prog.clamp(0.0, 0.999);
-                let w_idx = (prog * split.len() as f64).floor() as usize;
-                ov.words = split
-                    .iter()
-                    .enumerate()
-                    .map(|(wi, w)| OverlayWord {
-                        text: (*w).to_string(),
-                        state: if wi < w_idx { 1 } else if wi == w_idx { 2 } else { 0 },
-                    })
-                    .collect();
-            }
-        }
-
-        // Duet / overlapping second active line support
-        let mut duet_idx: Option<usize> = None;
-        for (i, l) in lines.iter().enumerate() {
-            if i != idx as usize && l.time <= t && t < l.end_time {
-                duet_idx = Some(i);
-                break;
-            }
-        }
-        if let Some(di) = duet_idx {
-            let dline = &lines[di];
-            ov.curr2 = dline.text.clone();
-            if let Some(ref ws) = dline.words {
-                ov.words2 = ws
-                    .iter()
-                    .map(|w| OverlayWord {
-                        text: w.text.clone(),
-                        state: if t >= w.end { 1 } else if t >= w.start { 2 } else { 0 },
-                    })
-                    .collect();
-            } else {
-                ov.words2.clear();
-            }
-        } else {
-            ov.curr2.clear();
-            ov.words2.clear();
-        }
-    } else {
-        ov.words.clear();
-        ov.curr2.clear();
-        ov.words2.clear();
-    }
+    });
 }
 
 fn spawn_smtc_worker(state: Arc<AppState>) {
@@ -1641,25 +1544,11 @@ fn spawn_smtc_worker(state: Arc<AppState>) {
                                 parsed.cover = m.cover.clone();
                             }
                             let track_changed = !parsed.track_key.is_empty() && parsed.track_key != prev_track;
-                            let title = parsed.title.clone();
-                            let artist = parsed.artist.clone();
-                            let tkey = parsed.track_key.clone();
                             *m = parsed;
                             drop(m);
                             if track_changed {
-                                {
-                                    let mut ov = state.overlay.lock().unwrap();
-                                    ov.track_key = tkey;
-                                    ov.title = title;
-                                    ov.artist = artist;
-                                    ov.prev.clear();
-                                    ov.curr = "Memuat lirik...".into();
-                                    ov.next.clear();
-                                    ov.words.clear();
-                                    ov.loading = true;
-                                    ov.from_client = false;
-                                }
-                                sync_server_overlay_fallback(&state);
+                                state.nav_until_ms.store(0, Ordering::Relaxed);
+                                ensure_overlay_lyrics(&state);
                             }
                         } else {
                             m.sessions = parsed.sessions;
@@ -1673,6 +1562,12 @@ fn spawn_smtc_worker(state: Arc<AppState>) {
         *state.smtc_stdin.lock().unwrap() = None;
         thread::sleep(Duration::from_secs(2));
     });
+}
+
+fn save_overlay_config(state: &AppState, cfg: &OverlayConfig) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(cfg) {
+        let _ = fs::write(state.workspace.join(".overlay-config.json"), bytes);
+    }
 }
 
 // --- HTTP Server ---
@@ -1856,7 +1751,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         return;
     }
     let mut body_bytes = buf[hdr_end..].to_vec();
-    while body_bytes.len() < content_len && body_bytes.len() < 262_144 {
+    while body_bytes.len() < content_len && body_bytes.len() < 2_097_152 {
         match s.read(&mut tmp) {
             Ok(0) | Err(_) => break,
             Ok(n) => body_bytes.extend_from_slice(&tmp[..n]),
@@ -1866,6 +1761,9 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     let (raw_path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     let pathname = percent_decode_str(raw_path).decode_utf8_lossy().into_owned();
     let query = parse_query(query_str);
+    if !pathname.ends_with("/api/yt-ad") {
+        state.last_request_ms.store(now_ms(), Ordering::Relaxed);
+    }
 
     if pathname.ends_with("/api/audio") {
         state.last_studio_heartbeat_ms.store(now_ms(), Ordering::Relaxed);
@@ -1914,7 +1812,11 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         } else {
             (false, false)
         };
+        let overlay_running = is_overlay_running(state);
+        let click_through = state.overlay.lock().unwrap().click_through;
         let body = serde_json::to_vec(&json!({
+            "overlayRunning": overlay_running,
+            "overlayClickThrough": click_through,
             "active": m.active,
             "title": m.title,
             "artist": m.artist,
@@ -1975,28 +1877,21 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         let val = val.as_str();
         if cmd == "scope" && !val.is_empty() {
             *state.media_scope.lock().unwrap() = val.to_string();
-            {
-                let mut ov = state.overlay.lock().unwrap();
-                ov.prev.clear();
-                ov.curr = "Memuat lirik...".into();
-                ov.next.clear();
-                ov.words.clear();
-                ov.loading = true;
-            }
             ok = send_smtc_command(state, &format!("scope:{}", val));
         } else if matches!(cmd, "playpause" | "play" | "pause" | "next" | "prev" | "refresh") {
             if cmd == "next" || cmd == "prev" {
-                let mut ov = state.overlay.lock().unwrap();
-                ov.prev.clear();
-                ov.curr = "Memuat lirik...".into();
-                ov.next.clear();
-                ov.words.clear();
-                ov.loading = true;
+                // Time-limited: "prev" often just restarts the same song, so waiting for a track
+                // change would leave the overlay loading forever.
+                state.nav_until_ms.store(now_ms() + 1500, Ordering::Relaxed);
             }
             ok = send_smtc_command(state, cmd);
-        } else if cmd == "toggle_clickthrough" {
-            let mut ov = state.overlay.lock().unwrap();
-            ov.config.click_through = !ov.config.click_through;
+        } else if cmd == "toggle_clickthrough" || cmd == "set_clickthrough" {
+            let cfg = {
+                let mut ov = state.overlay.lock().unwrap();
+                ov.click_through = if cmd == "set_clickthrough" { val == "1" } else { !ov.click_through };
+                ov.clone()
+            };
+            save_overlay_config(state, &cfg);
             ok = true;
         } else if cmd == "skip_ad" {
             state.ad_skip_requested.store(true, Ordering::Relaxed);
@@ -2039,7 +1934,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
         let mut running = is_overlay_running(state);
         if action == "on" || (action == "toggle" && !running) {
             running = start_overlay_process(state);
-            if running && state.overlay.lock().unwrap().config.show_spectrum {
+            if running && state.overlay.lock().unwrap().show_spectrum {
                 wake_audio_bridge_if_needed(state);
             }
         } else if action == "off" || (action == "toggle" && running) {
@@ -2047,7 +1942,7 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             running = false;
         }
         let avail = find_exe(&state.workspace, "lyrics-overlay.exe").is_some();
-        let cfg = state.overlay.lock().unwrap().config.clone();
+        let cfg = state.overlay.lock().unwrap().clone();
         let body = serde_json::to_vec(&json!({
             "running": running,
             "available": avail,
@@ -2061,12 +1956,17 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     if pathname.ends_with("/api/overlay-state") {
         if method == "POST" {
             if let Ok(p) = serde_json::from_slice::<Value>(&body_bytes) {
-                if let Some(cfg_val) = p.get("config") {
-                    if let Ok(cfg) = serde_json::from_value::<OverlayConfig>(cfg_val.clone()) {
-                        state.overlay.lock().unwrap().config = cfg.clone();
-                        if let Ok(cfg_bytes) = serde_json::to_vec_pretty(&cfg) {
-                            let _ = fs::write(state.workspace.join(".overlay-config.json"), cfg_bytes);
-                        }
+                if let Some(patch) = p.get("config").and_then(|v| v.as_object()) {
+                    // Merge, so a client that does not know a setting can never reset it.
+                    let mut ov = state.overlay.lock().unwrap();
+                    let mut merged = serde_json::to_value(&*ov).unwrap_or_default();
+                    if let Some(obj) = merged.as_object_mut() {
+                        obj.extend(patch.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
+                    if let Ok(cfg) = serde_json::from_value::<OverlayConfig>(merged) {
+                        *ov = cfg.clone();
+                        drop(ov);
+                        save_overlay_config(state, &cfg);
                     }
                 }
                 if let Some(off) = p.get("offsetSec").and_then(|v| v.as_f64()) {
@@ -2077,13 +1977,40 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             send_http(&mut s, &cors, "200 OK", "application/json", &body);
             return;
         }
-        sync_server_overlay_fallback(state);
-        let ov = state.overlay.lock().unwrap().clone();
-        let mut val = serde_json::to_value(ov).unwrap_or(json!({}));
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("running".into(), json!(is_overlay_running(state)));
+        let body = serde_json::to_vec(&json!({
+            "running": is_overlay_running(state),
+            "config": state.overlay.lock().unwrap().clone(),
+        }))
+        .unwrap_or_default();
+        send_http(&mut s, &cors, "200 OK", "application/json; charset=utf-8", &body);
+        return;
+    }
+
+    if pathname.ends_with("/api/overlay-lyrics") {
+        if method == "POST" {
+            // Lyrics picked or searched manually in Studio.
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Chosen {
+                track_key: String,
+                lines: Vec<LyricLine>,
+            }
+            let ok = match serde_json::from_slice::<Chosen>(&body_bytes) {
+                Ok(c) if state.media.lock().unwrap().track_key == c.track_key => {
+                    let mut sl = state.server_lyrics.lock().unwrap();
+                    sl.track_key = c.track_key;
+                    sl.fetching = false;
+                    set_overlay_lyrics(&mut sl, c.lines);
+                    true
+                }
+                _ => false,
+            };
+            let body = serde_json::to_vec(&json!({ "ok": ok })).unwrap_or_default();
+            send_http(&mut s, &cors, "200 OK", "application/json", &body);
+            return;
         }
-        let body = serde_json::to_vec(&val).unwrap_or_default();
+        let lines = Arc::clone(&state.server_lyrics.lock().unwrap().lines);
+        let body = serde_json::to_vec(&*lines).unwrap_or_default();
         send_http(&mut s, &cors, "200 OK", "application/json; charset=utf-8", &body);
         return;
     }
@@ -2123,42 +2050,39 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
     }
 
     if pathname.ends_with("/api/overlay-feed") {
-        sync_server_overlay_fallback(state);
-        let m = state.media.lock().unwrap().clone();
-        let ov = state.overlay.lock().unwrap().clone();
-        let fetching = state.server_lyrics.lock().unwrap().fetching;
-        let cfg = &ov.config;
-        let words_enc = ov
-            .words
-            .iter()
-            .map(|w| format!("{}\x1f{}", clean_line(&w.text).replace('\x1f', ""), w.state))
-            .collect::<Vec<_>>()
-            .join("\t");
-        let words2_enc = ov
-            .words2
-            .iter()
-            .map(|w| format!("{}\x1f{}", clean_line(&w.text).replace('\x1f', ""), w.state))
-            .collect::<Vec<_>>()
-            .join("\t");
-        let auth_active = m.active || ov.active;
-        let auth_playing = if m.active { m.status == "Playing" } else { ov.playing };
-        let auth_title = if m.active && !m.title.is_empty() { &m.title } else { &ov.title };
-        let auth_artist = if m.active && !m.artist.is_empty() { &m.artist } else { &ov.artist };
-        let cov_ver = if !m.cover.is_empty() { m.cover_version } else { 0 };
+        ensure_overlay_lyrics(state);
+        let cfg = state.overlay.lock().unwrap().clone();
+        let (fetching, lyrics_version, offset_sec) = {
+            let sl = state.server_lyrics.lock().unwrap();
+            (sl.fetching, sl.version, sl.offset_sec)
+        };
+        let loading = fetching || state.nav_until_ms.load(Ordering::Relaxed) > now_ms();
         let b = |v: bool| if v { 1 } else { 0 };
-        let payload = [
-            format!("active={}", b(auth_active)),
-            format!("playing={}", b(auth_playing)),
-            format!("loading={}", b(ov.loading || fetching)),
-            format!("title={}", clean_line(auth_title)),
-            format!("artist={}", clean_line(auth_artist)),
-            format!("cover_version={}", cov_ver),
-            format!("prev={}", clean_line(&ov.prev)),
-            format!("curr={}", clean_line(&ov.curr)),
-            format!("curr2={}", clean_line(&ov.curr2)),
-            format!("next={}", clean_line(&ov.next)),
-            format!("words={}", words_enc),
-            format!("words2={}", words2_enc),
+        let mut payload = {
+            // Borrow instead of cloning: the state holds the full-size cover as base64.
+            let m = state.media.lock().unwrap();
+            let playing = m.active && m.status == "Playing";
+            let mut pos = m.position;
+            if playing {
+                pos += now_ms().saturating_sub(m.updated_at_ms) as f64 / 1000.0;
+            }
+            if m.duration > 0.0 {
+                pos = pos.min(m.duration);
+            }
+            vec![
+                format!("active={}", b(m.active)),
+                format!("playing={}", b(playing)),
+                format!("loading={}", b(m.active && loading)),
+                format!("title={}", clean_line(&m.title)),
+                format!("artist={}", clean_line(&m.artist)),
+                format!("cover_version={}", if m.cover.is_empty() { 0 } else { m.cover_version }),
+                format!("pos_ms={}", (pos * 1000.0) as i64),
+                format!("dur_ms={}", (m.duration * 1000.0) as i64),
+            ]
+        };
+        payload.extend([
+            format!("offset_ms={}", (offset_sec * 1000.0) as i64),
+            format!("lyrics_version={}", lyrics_version),
             format!("pos={}", clean_line(&cfg.pos)),
             format!("bar_w={}", cfg.bar_width.round() as i32),
             format!("scale={:.2}", cfg.scale),
@@ -2193,6 +2117,9 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
             format!("lyrics_bg_mode={}", clean_line(&cfg.lyrics_bg_mode)),
             format!("lyrics_bg_opacity={:.2}", cfg.lyrics_bg_opacity),
             format!("show_controls={}", b(cfg.show_controls)),
+            format!("auto_hide_bar={}", b(cfg.auto_hide_bar)),
+            format!("show_progress={}", b(cfg.show_progress)),
+            format!("max_fps={}", cfg.max_fps),
             format!("reset_pos_token={}", cfg.reset_pos_token),
             format!(
                 "ad_active={}",
@@ -2204,8 +2131,8 @@ fn handle_client(mut s: TcpStream, state: &Arc<AppState>) {
                 b(now_ms().saturating_sub(state.ad_updated_ms.load(Ordering::Relaxed)) < 4500
                     && state.ad_skippable.load(Ordering::Relaxed))
             ),
-        ]
-        .join("\n");
+        ]);
+        let payload = payload.join("\n");
         send_http(&mut s, &cors, "200 OK", "text/plain; charset=utf-8", payload.as_bytes());
         return;
     }
@@ -2248,21 +2175,23 @@ fn serve_listener(listener: TcpListener, state: Arc<AppState>) {
 
 fn main() {
     let workspace = find_workspace_dir();
-    let mut initial_overlay = OverlayState::default();
+    let mut initial_overlay = OverlayConfig::default();
     if let Ok(bytes) = fs::read(workspace.join(".overlay-config.json")) {
         if let Ok(cfg) = serde_json::from_slice::<OverlayConfig>(&bytes) {
-            initial_overlay.config = cfg;
+            initial_overlay = cfg;
         }
     }
     let state = Arc::new(AppState {
         workspace,
         media: Mutex::new(MediaState::default()),
         overlay: Mutex::new(initial_overlay),
+        nav_until_ms: AtomicU64::new(0),
         server_lyrics: Mutex::new(ServerLyricsState::default()),
         lyrics_cache: Mutex::new(LyricsCache::new()),
         media_scope: Mutex::new("music".into()),
         cached_cover_rgba: Mutex::new((0, Vec::new())),
         last_studio_heartbeat_ms: AtomicU64::new(now_ms()),
+        last_request_ms: AtomicU64::new(now_ms()),
         audio_hibernated: AtomicBool::new(false),
         audio_proc: Mutex::new(None),
         overlay_proc: Mutex::new(None),
@@ -2280,8 +2209,17 @@ fn main() {
     let hib_state = Arc::clone(&state);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(4));
-        let studio_active = now_ms().saturating_sub(hib_state.last_studio_heartbeat_ms.load(Ordering::Relaxed)) < 8000;
-        let overlay_needs_audio = is_overlay_running(&hib_state) && hib_state.overlay.lock().unwrap().config.show_spectrum;
+        let idle_ms = now_ms().saturating_sub(hib_state.last_studio_heartbeat_ms.load(Ordering::Relaxed));
+        let studio_active = idle_ms < 8000;
+        let overlay_running = is_overlay_running(&hib_state);
+        // The overlay polls constantly and a hidden Studio pings once a minute, so silence means
+        // both are closed: do not linger in the background forever.
+        let unused_ms = now_ms().saturating_sub(hib_state.last_request_ms.load(Ordering::Relaxed));
+        if unused_ms > 10 * 60_000 {
+            stop_audio_bridge_for_hibernation(&hib_state);
+            std::process::exit(0); // the SMTC worker exits once its stdin closes
+        }
+        let overlay_needs_audio = overlay_running && hib_state.overlay.lock().unwrap().show_spectrum;
         if !studio_active && !overlay_needs_audio {
             if !hib_state.audio_hibernated.load(Ordering::Relaxed) {
                 stop_audio_bridge_for_hibernation(&hib_state);
@@ -2299,4 +2237,40 @@ fn main() {
     // (source code, .git, browser profile) to the local network and is gone on purpose.
     let bridge_listener = TcpListener::bind("127.0.0.1:19847").expect("Failed to bind 127.0.0.1:19847");
     serve_listener(bridge_listener, state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(ttml: &str) -> Vec<String> {
+        parse_ttml_words(ttml).into_iter().map(|w| w.text).collect()
+    }
+
+    #[test]
+    fn ttml_joins_syllables_and_skips_background() {
+        let t = r#"<span begin="1.0" end="1.2">beau</span><span begin="1.2" end="1.4">ti</span><span begin="1.4" end="1.6">ful</span> <span begin="2.0" end="2.4">day</span><span ttm:role="x-bg"><span begin="3" end="4">(ooh)</span> <span begin="4" end="5">yeah</span></span>"#;
+        assert_eq!(words(t), ["beautiful", "day"]);
+        let w = parse_ttml_words(t);
+        assert!((w[0].start - 1.0).abs() < 1e-9 && (w[0].end - 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ttml_without_whitespace_keeps_words() {
+        assert_eq!(words(r#"<span begin="1">hello</span><span begin="2">world</span>"#), ["hello", "world"]);
+        assert_eq!(words(r#"<span begin="1">hello </span><span begin="2">world</span>"#), ["hello", "world"]);
+    }
+
+    #[test]
+    fn matching_is_unicode_aware() {
+        assert_eq!(token_similarity("夜に駆ける", "夜に駆ける"), 1.0);
+        assert_eq!(token_similarity("夜に駆ける", "群青"), 0.0);
+        assert_eq!(normalize_text("Beyoncé - HALO!"), "beyoncé halo");
+    }
+
+    #[test]
+    fn config_merge_defaults() {
+        let c: OverlayConfig = serde_json::from_str(r#"{"pos":"bottom"}"#).unwrap();
+        assert!(c.pos == "bottom" && c.max_fps == 60 && c.show_progress);
+    }
 }
