@@ -297,6 +297,7 @@ fn worker(slot: Arc<(Mutex<Slot>, Condvar)>, wake: impl Fn()) {
     let mut cap = Capture::default();
     let mut excluded: isize = 0;
     let mut unchanged = 0u32;
+    let mut due = Instant::now();
 
     loop {
         let req = {
@@ -336,14 +337,14 @@ fn worker(slot: Arc<(Mutex<Slot>, Condvar)>, wake: impl Fn()) {
                 Next::Unchanged if !moved => continue,
                 _ => {}
             }
+            let work = Instant::now();
             if let Some(out) = cap.run(&req) {
                 slot.0.lock().unwrap().out = Some(out);
                 wake();
             }
-            if req.fps > 0 {
-                let frame = Duration::from_secs_f64(1.0 / req.fps as f64);
-                thread::sleep(frame.saturating_sub(started.elapsed()));
-            }
+            let now = Instant::now();
+            due = next_due(due, now, now - work, req.fps);
+            thread::sleep(due.saturating_duration_since(now));
             continue;
         }
 
@@ -367,6 +368,17 @@ fn worker(slot: Arc<(Mutex<Slot>, Condvar)>, wake: impl Fn()) {
             let _ = slot.1.wait_timeout(g, rest);
         }
     }
+}
+
+/// When the next GPU update may start. Counting from the previous deadline instead of from now keeps
+/// the average rate exact, although every update also waits for the monitor. An update that takes
+/// long means the GPU is busy with the game: rest twice as long, so the blur steps back by itself.
+fn next_due(due: Instant, now: Instant, spent: Duration, fps: u32) -> Instant {
+    let frame = if fps > 0 { Duration::from_secs_f64(1.0 / fps as f64) } else { Duration::ZERO };
+    let rest = if spent > Duration::from_millis(3) { spent * 2 } else { Duration::ZERO };
+    // After a pause, do not rush to catch up on missed updates.
+    let next = due + frame;
+    if next + frame < now { now + rest } else { next.max(now + rest) }
 }
 
 #[derive(Default)]
@@ -470,6 +482,24 @@ mod tests {
         assert!(row.windows(2).all(|p| p[0] <= p[1] + 0.01), "monotonic ramp: {row:?}");
         assert!((row[w / 2 - 1] + row[w / 2] - 255.0).abs() < 0.5, "edge stays centred: {row:?}");
         assert!(row[0] < 2.0 && row[w - 1] > 253.0);
+    }
+
+    #[test]
+    fn pacing_is_exact_and_yields_to_a_busy_gpu() {
+        let (t0, ms) = (Instant::now(), Duration::from_millis);
+        // 100 fps on a 144 Hz monitor: starts are late by up to 6.9 ms, the average must not be.
+        let (mut due, mut now, mut n) = (t0, t0, 0);
+        while now < t0 + ms(2000) {
+            due = next_due(due, now, ms(1), 100);
+            let ticks = (due.max(now) - t0).as_secs_f64() * 144.0;
+            now = t0 + Duration::from_secs_f64((ticks.floor() + 1.0) / 144.0);
+            n += 1;
+        }
+        assert!((196..=204).contains(&n), "{n} updates in 2 s");
+        assert_eq!(next_due(t0, t0, ms(1), 0), t0, "follows the monitor");
+        assert_eq!(next_due(t0, t0, ms(10), 0), t0 + ms(20), "steps back when slow");
+        let late = t0 + ms(5000);
+        assert_eq!(next_due(t0, late, ms(1), 60), late, "no burst after a pause");
     }
 
     #[test]
