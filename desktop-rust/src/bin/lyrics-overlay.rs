@@ -11,6 +11,8 @@
 
 #[path = "../overlay/blur.rs"]
 mod blur;
+#[path = "../overlay/dda.rs"]
+mod dda;
 #[path = "../overlay/lyrics.rs"]
 mod lyrics;
 #[path = "../overlay/net.rs"]
@@ -354,6 +356,7 @@ struct App {
     backdrop: blur::Backdrop,
     plate: Option<paint::Backplate>,
     plate_area: RectI,
+    plate_at: Instant,
     scripts: Scripts,
 
     last_frame: Instant,
@@ -405,11 +408,13 @@ impl App {
             poke,
             backdrop: blur::Backdrop::spawn(move || {
                 if !sh2.animating.load(Relaxed) {
-                    ctx.request_repaint();
+                    // A plain request_repaint() draws two frames.
+                    ctx.request_repaint_after(Duration::from_nanos(1));
                 }
             }),
             plate: None,
             plate_area: RectI::default(),
+            plate_at: now,
             scripts: Scripts::default(),
             last_frame: now,
             vis: 0.0,
@@ -1091,8 +1096,9 @@ impl eframe::App for App {
         let ppp = ctx.pixels_per_point();
         let wr = win::window_rect(hwnd).unwrap_or_default();
         if let Some(o) = self.backdrop.take() {
-            let img = ColorImage::from_rgba_unmultiplied([o.w, o.h], &o.rgba);
+            let img = ColorImage { size: [o.w, o.h], pixels: o.pixels };
             self.plate_area = o.area;
+            self.plate_at = now;
             match &mut self.plate {
                 Some(b) => b.tex.set(img, TextureOptions::LINEAR),
                 None => {
@@ -1244,15 +1250,18 @@ impl eframe::App for App {
             *sh.hit.lock().unwrap() = hit;
 
             let req = blur_area.filter(|_| hwnd != 0).map(|r| {
-                // The lyrics background changes shape all the time. Capturing the whole window then
-                // means there is always a finished picture behind it, whatever it grows into.
-                let b = px(if self.bg_rect.is_some() { rect } else { r.intersect(rect) });
+                // The lyrics background changes shape all the time: take a margin and coarse steps,
+                // so there is always a finished picture behind it, whatever it grows into.
+                let b = px(if self.bg_rect.is_some() { r.expand(24.0).intersect(rect) } else { r.intersect(rect) });
+                let b = RectI { left: b.left & !63, top: b.top & !63, right: (b.right + 63) & !63, bottom: (b.bottom + 63) & !63 };
                 blur::Request {
                     hwnd,
                     area: RectI { left: wr.left + b.left, top: wr.top + b.top, right: wr.left + b.right, bottom: wr.top + b.bottom },
                     radius_px: cfg.blur_radius * ppp,
                     glass: cfg.glass,
                     light_text: cfg.text_color.iter().map(|c| *c as u32).sum::<u32>() > 330,
+                    fps: cfg.blur_fps,
+                    shrink: cfg.blur_shrink,
                 }
             });
             if req.is_none() {
@@ -1262,7 +1271,14 @@ impl eframe::App for App {
         });
 
         // Capped frame rate: the GPU belongs to the game.
-        let frame = 1.0 / cfg.max_fps as f64;
+        // While the scene behind the glass moves, draw as often as the blur updates, or its motion
+        // would be cut down to the animation frame rate.
+        let blur_fps = match cfg.blur_fps {
+            0 => 240, // vsync brings this down to the monitor's rate
+            n => n,
+        };
+        let live = self.plate.is_some() && now.duration_since(self.plate_at) < Duration::from_millis(150);
+        let frame = 1.0 / if live { cfg.max_fps.max(blur_fps) } else { cfg.max_fps } as f64;
         // The progress line advances slowly on its own.
         let slow = (f.playing && cfg.show_progress && cfg.show_controls && self.bar_vis > 0.0).then_some(0.5);
         let wait = if busy { Some(frame) } else { [next, slow].into_iter().flatten().reduce(f64::min).map(|w| w.clamp(frame, 5.0)) };

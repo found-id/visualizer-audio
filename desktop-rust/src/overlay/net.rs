@@ -24,6 +24,8 @@ pub struct Config {
     pub glass: bool,
     pub real_blur: bool,
     pub blur_radius: f32,
+    pub blur_fps: u32,
+    pub blur_shrink: usize,
     pub bar_radius: f32,
     pub bg_color: [u8; 3],
     pub bg_opacity: f32,
@@ -82,6 +84,8 @@ impl Default for Config {
             glass: true,
             real_blur: false,
             blur_radius: 10.0,
+            blur_fps: 60,
+            blur_shrink: 4,
             bar_radius: 16.0,
             bg_color: [15, 16, 20],
             bg_opacity: 0.68,
@@ -197,6 +201,14 @@ pub fn parse_feed(body: &str) -> Feed {
             "glass_effect" => c.glass = on,
             "real_blur" => c.real_blur = on,
             "blur_radius" => c.blur_radius = num(v, 10.0, 2.0, 40.0),
+            "blur_fps" => c.blur_fps = v.parse().unwrap_or(60).min(240),
+            "blur_quality" => {
+                c.blur_shrink = match v {
+                    "light" => 8,
+                    "fine" => 2,
+                    _ => 4,
+                }
+            }
             "bar_radius" => c.bar_radius = num(v, 16.0, 4.0, 28.0),
             "bg_color" => c.bg_color = hex(v, c.bg_color),
             "bg_opacity" => c.bg_opacity = num(v, 0.68, 0.0, 1.0),

@@ -93,6 +93,8 @@ let overlayState = {
     autoHideBar: false,
     showProgress: true,
     maxFps: 60,
+    blurFps: 60,
+    blurQuality: 'standard',
     resetPosToken: 0,
   },
 };
@@ -1237,7 +1239,7 @@ async function handleRequest(req, res) {
     ps.on('close', () => {
       let ok = out.includes('FOCUSED');
       if (!ok) {
-        const exeCandidates = ['Cobra Audio.exe', 'Audio Spectrum Studio.exe']
+        const exeCandidates = ['Cobra Audio.exe']
           .map((n) => path.join(WORKSPACE_DIR, n))
           .find((p) => fs.existsSync(p));
         if (exeCandidates) {
@@ -1315,6 +1317,8 @@ async function handleRequest(req, res) {
       `auto_hide_bar=${cfg.autoHideBar === true ? 1 : 0}`,
       `show_progress=${cfg.showProgress !== false ? 1 : 0}`,
       `max_fps=${Math.round(Number(cfg.maxFps || 60))}`,
+      `blur_fps=${Math.round(Number(cfg.blurFps ?? 60))}`,
+      `blur_quality=${cleanLine(cfg.blurQuality || 'standard')}`,
       `reset_pos_token=${Number(cfg.resetPosToken || 0)}`,
       `ad_active=${Date.now() - ytAdState.updatedAt < 4500 && ytAdState.active ? 1 : 0}`,
       `ad_skippable=${Date.now() - ytAdState.updatedAt < 4500 && ytAdState.skippable ? 1 : 0}`,

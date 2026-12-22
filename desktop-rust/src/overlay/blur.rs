@@ -5,10 +5,13 @@
 //! resizing a pill never needs a new capture and rendering never waits for the screen copy.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use eframe::egui::Color32;
+
+use super::dda::{Duplicator, Next};
 use super::win::{self, RectI};
 
 type Handle = isize;
@@ -118,25 +121,41 @@ impl Drop for Surface {
     }
 }
 
-/// Averages `f`x`f` blocks of BGRA into RGB with 6 extra bits of precision. Blurring in plain 8 bits
-/// darkens the picture a little on every pass and leaves visible bands in smooth gradients.
-fn downsample(src: &[u8], stride: usize, w: usize, h: usize, f: usize, out: &mut Vec<u16>) -> (usize, usize) {
+/// One RGB pixel (0..255) plus padding, the shape SIMD registers like. Floats also keep the passes
+/// from darkening the picture or leaving bands in smooth gradients, which 8-bit maths does.
+type Px = [f32; 4];
+
+fn add(a: Px, b: Px) -> Px {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+fn mix(a: Px, k: f32, b: Px, l: f32) -> Px {
+    [a[0] * k + b[0] * l, a[1] * k + b[1] * l, a[2] * k + b[2] * l, a[3] * k + b[3] * l]
+}
+
+/// Averages `f`x`f` blocks of BGRA bytes.
+fn downsample(src: &[u8], stride: usize, w: usize, h: usize, f: usize, out: &mut Vec<Px>) -> (usize, usize) {
     let (ow, oh) = (w / f, h / f);
     out.clear();
-    out.reserve(ow * oh * 3);
-    let n = (f * f) as u32;
+    out.reserve(ow * oh);
+    if f == 1 {
+        for row in src.chunks_exact(stride).take(oh) {
+            out.extend(row[..ow * 4].chunks_exact(4).map(|p| [p[2] as f32, p[1] as f32, p[0] as f32, 0.0]));
+        }
+        return (ow, oh);
+    }
+    let k = 1.0 / (f * f) as f32;
     for y in 0..oh {
         for x in 0..ow {
-            let (mut b, mut g, mut r) = (0u32, 0u32, 0u32);
+            let mut c = [0u32; 3];
             for sy in 0..f {
                 let row = (y * f + sy) * stride + x * f * 4;
                 for px in src[row..row + f * 4].chunks_exact(4) {
-                    b += px[0] as u32;
-                    g += px[1] as u32;
-                    r += px[2] as u32;
+                    c[0] += px[2] as u32;
+                    c[1] += px[1] as u32;
+                    c[2] += px[0] as u32;
                 }
             }
-            out.extend([r, g, b].map(|v| (v * 64 / n) as u16));
+            out.push([c[0] as f32 * k, c[1] as f32 * k, c[2] as f32 * k, 0.0]);
         }
     }
     (ow, oh)
@@ -144,61 +163,76 @@ fn downsample(src: &[u8], stride: usize, w: usize, h: usize, f: usize, out: &mut
 
 /// Horizontal box blur that writes its result transposed, so running it twice blurs both axes and
 /// always reads memory in order.
-fn box_transpose(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
-    let mul = (1u32 << 16) / (r as u32 * 2 + 1);
-    for y in 0..h {
-        let row = &src[y * w * 3..(y + 1) * w * 3];
-        let at = |i: isize, c: usize| row[i.clamp(0, w as isize - 1) as usize * 3 + c] as u32;
-        let mut sum = [0u32; 3];
-        for i in -(r as isize)..=r as isize {
-            for (c, s) in sum.iter_mut().enumerate() {
-                *s += at(i, c);
-            }
-        }
-        for x in 0..w {
-            let o = (x * h + y) * 3;
-            let (add, del) = (x as isize + r as isize + 1, x as isize - r as isize);
-            for (c, s) in sum.iter_mut().enumerate() {
-                dst[o + c] = ((*s * mul + 0x8000) >> 16) as u16;
-                *s = *s + at(add, c) - at(del, c);
-            }
+fn box_transpose(src: &[Px], dst: &mut [Px], w: usize, h: usize, r: usize, line: &mut Vec<Px>) {
+    let k = 1.0 / (r * 2 + 1) as f32;
+    for (y, row) in src.chunks_exact(w).enumerate().take(h) {
+        // Repeat the border pixels, so the loop below needs no special cases.
+        line.clear();
+        line.resize(r, row[0]);
+        line.extend_from_slice(row);
+        line.resize(w + r * 2 + 1, row[w - 1]);
+        let mut sum = line[..r * 2 + 1].iter().fold([0.0; 4], |a, b| add(a, *b));
+        for (x, (old, new)) in line.iter().zip(&line[r * 2 + 1..]).enumerate().take(w) {
+            dst[x * h + y] = mix(sum, k, [0.0; 4], 0.0);
+            sum = add(sum, mix(*new, 1.0, *old, -1.0));
         }
     }
 }
 
 /// Three box passes per axis are visually indistinguishable from a gaussian.
-fn blur(img: &mut Vec<u16>, tmp: &mut Vec<u16>, w: usize, h: usize, r: usize) {
-    tmp.resize(img.len(), 0);
+fn blur(img: &mut Vec<Px>, tmp: &mut Vec<Px>, w: usize, h: usize, r: usize) {
+    tmp.resize(img.len(), [0.0; 4]);
+    let mut line = Vec::new();
     for _ in 0..3 {
-        box_transpose(img, tmp, w, h, r);
-        box_transpose(tmp, img, h, w, r);
+        box_transpose(img, tmp, w, h, r, &mut line);
+        box_transpose(tmp, img, h, w, r, &mut line);
     }
 }
 
 /// Final colours. Glass gets richer colour, and very bright (or, for dark text, very dark) areas are
 /// pulled towards the middle so the text stays readable on snow, skies or flashes.
-fn finish(img: &[u16], w: usize, glass: bool, light_text: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(img.len() / 3 * 4);
-    for (i, px) in img.chunks_exact(3).enumerate() {
-        let mut c = [px[0] as f32 / 64.0, px[1] as f32 / 64.0, px[2] as f32 / 64.0];
-        if glass {
-            let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-            let t = l / 255.0;
-            let target = if light_text { l * (1.0 - 0.36 * t * t) } else { l + (255.0 - l) * 0.36 * (1.0 - t) * (1.0 - t) };
-            c = c.map(|v| target + (v - l) * 1.35 * if light_text { target / l.max(1.0) } else { 1.0 });
+fn finish(img: &[Px], w: usize, glass: bool, light_text: bool) -> Vec<Color32> {
+    // A fixed, invisible grain hides the remaining 8-bit steps.
+    static GRAIN: OnceLock<Vec<f32>> = OnceLock::new();
+    let grain = GRAIN.get_or_init(|| {
+        let mut v = 0x9E37_79B1u32;
+        let mut next = || {
+            v ^= v << 13;
+            v ^= v >> 17;
+            v ^= v << 5;
+            (v >> 8) as f32 / (1u32 << 24) as f32
+        };
+        (0..64 * 64).map(|_| next()).collect()
+    });
+    let mut out = Vec::with_capacity(img.len());
+    for (y, row) in img.chunks_exact(w).enumerate() {
+        for (x, px) in row.iter().enumerate() {
+            let mut c = *px;
+            if glass {
+                let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+                let t = l / 255.0;
+                let (to, sat) = if light_text {
+                    let k = 1.0 - 0.36 * t * t;
+                    (l * k, 1.35 * k)
+                } else {
+                    (l + (255.0 - l) * 0.36 * (1.0 - t) * (1.0 - t), 1.35)
+                };
+                c = c.map(|v| to + (v - l) * sat);
+            }
+            let g = grain[(y & 63) * 64 + (x & 63)];
+            let [r, g, b, _] = c.map(|v| (v + g) as u8);
+            out.push(Color32::from_rgb(r, g, b));
         }
-        // A fixed, invisible grain hides the remaining 8-bit steps.
-        let (x, y) = ((i % w) as u32, (i / w) as u32);
-        let grain = ((x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)).wrapping_mul(0xC2B2_AE3D) >> 24) as f32 / 256.0;
-        out.extend(c.map(|v| (v + grain).clamp(0.0, 255.0) as u8));
-        out.push(255);
     }
     out
 }
 
-fn fingerprint(img: &[u16]) -> u64 {
-    // Ignore the lowest bits: video dithering must not count as a change.
-    img.iter().fold(0xcbf2_9ce4_8422_2325, |h, v| (h ^ (v >> 8) as u64).wrapping_mul(0x0100_0000_01b3))
+fn fingerprint(img: &[Px]) -> u64 {
+    // Whole steps of 4: video dithering must not count as a change.
+    img.iter().fold(0xcbf2_9ce4_8422_2325, |h, p| {
+        let v = (p[0] as u64 >> 2) | (p[1] as u64 >> 2) << 8 | (p[2] as u64 >> 2) << 16;
+        (h ^ v).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -210,6 +244,10 @@ pub struct Request {
     pub radius_px: f32,
     pub glass: bool,
     pub light_text: bool,
+    /// Updates per second; 0 follows the monitor.
+    pub fps: u32,
+    /// How much the picture is shrunk before blurring: 2 (finest), 4 or 8.
+    pub shrink: usize,
 }
 
 pub struct Output {
@@ -217,7 +255,7 @@ pub struct Output {
     pub area: RectI,
     pub w: usize,
     pub h: usize,
-    pub rgba: Vec<u8>,
+    pub pixels: Vec<Color32>,
 }
 
 #[derive(Default)]
@@ -285,6 +323,31 @@ fn worker(slot: Arc<(Mutex<Slot>, Condvar)>, wake: impl Fn()) {
         }
 
         let started = Instant::now();
+        // GPU path: sleeps until the desktop changes, so it costs nothing while the screen is still.
+        cap.open_gpu(&req);
+        if let Some(gpu) = &mut cap.gpu {
+            let moved = cap.last.map_or(true, |(r, _)| r != req);
+            match gpu.next(if moved { 8 } else { 50 }) {
+                Next::Lost => {
+                    cap.gpu = None;
+                    cap.gpu_retry = Some(Instant::now() + Duration::from_millis(300));
+                    continue;
+                }
+                Next::Unchanged if !moved => continue,
+                _ => {}
+            }
+            if let Some(out) = cap.run(&req) {
+                slot.0.lock().unwrap().out = Some(out);
+                wake();
+            }
+            if req.fps > 0 {
+                let frame = Duration::from_secs_f64(1.0 / req.fps as f64);
+                thread::sleep(frame.saturating_sub(started.elapsed()));
+            }
+            continue;
+        }
+
+        // GDI fallback.
         if let Some(out) = cap.run(&req) {
             unchanged = 0;
             slot.0.lock().unwrap().out = Some(out);
@@ -309,18 +372,40 @@ fn worker(slot: Arc<(Mutex<Slot>, Condvar)>, wake: impl Fn()) {
 #[derive(Default)]
 struct Capture {
     surface: Option<Surface>,
-    img: Vec<u16>,
-    tmp: Vec<u16>,
+    img: Vec<Px>,
+    tmp: Vec<Px>,
     last: Option<(Request, u64)>,
+    gpu: Option<Duplicator>,
+    gpu_retry: Option<Instant>,
 }
 
 impl Capture {
+    /// (Re)opens GPU capture for the monitor the overlay is on. Failures are retried now and then:
+    /// a game switching display modes, or a locked screen, only blocks it for a while.
+    fn open_gpu(&mut self, req: &Request) {
+        let (x, y) = ((req.area.left + req.area.right) / 2, (req.area.top + req.area.bottom) / 2);
+        let on = |m: &RectI| x >= m.left && x < m.right && y >= m.top && y < m.bottom;
+        if self.gpu.as_ref().is_some_and(|g| !on(&g.monitor)) {
+            self.gpu = None;
+        }
+        if self.gpu.is_none() && self.gpu_retry.map_or(true, |t| Instant::now() >= t) {
+            self.gpu = Duplicator::open(x, y);
+            self.gpu_retry = Some(Instant::now() + Duration::from_secs(5));
+        }
+    }
+
     fn run(&mut self, req: &Request) -> Option<Output> {
-        let f = if req.radius_px >= 9.0 { 4 } else { 2 };
+        let f = if req.radius_px >= 9.0 { req.shrink.clamp(2, 8) } else { 2 };
         // Take some surroundings too, so colours bleed in from outside like real frosted glass.
         let pad = (req.radius_px * 1.5) as i32 + 8;
-        let (vx, vy) = unsafe { (GetSystemMetrics(76), GetSystemMetrics(77)) };
-        let (vw, vh) = unsafe { (GetSystemMetrics(78), GetSystemMetrics(79)) };
+        let screen = match &self.gpu {
+            Some(g) => g.monitor,
+            None => unsafe {
+                let (x, y) = (GetSystemMetrics(76), GetSystemMetrics(77));
+                RectI { left: x, top: y, right: x + GetSystemMetrics(78), bottom: y + GetSystemMetrics(79) }
+            },
+        };
+        let (vx, vy, vw, vh) = (screen.left, screen.top, screen.w(), screen.h());
         // The sampling grid is fixed to the screen; a wandering grid makes the blur shimmer.
         let scr = RectI {
             left: (req.area.left - pad).max(vx) & !7,
@@ -338,11 +423,21 @@ impl Capture {
         if scr.w() < 16 || scr.h() < 16 {
             return None;
         }
-        if self.surface.as_ref().map_or(true, |s| s.w < scr.w() || s.h < scr.h()) {
-            self.surface = Surface::new((scr.w() + 63) & !63, (scr.h() + 63) & !63);
-        }
-        let (px, stride) = self.surface.as_mut()?.grab(scr)?;
-        let (w, h) = downsample(px, stride, scr.w() as usize, scr.h() as usize, f, &mut self.img);
+        let (sw, sh) = (scr.w() as usize, scr.h() as usize);
+        let img = &mut self.img;
+        let from_gpu = self.gpu.as_mut().filter(|g| g.has_frame()).and_then(|g| {
+            g.read(scr, f.trailing_zeros(), |px, stride| downsample(px, stride, sw / f, sh / f, 1, img))
+        });
+        let (w, h) = match from_gpu {
+            Some(size) => size,
+            None => {
+                if self.surface.as_ref().map_or(true, |s| s.w < scr.w() || s.h < scr.h()) {
+                    self.surface = Surface::new((scr.w() + 63) & !63, (scr.h() + 63) & !63);
+                }
+                let (px, stride) = self.surface.as_mut()?.grab(scr)?;
+                downsample(px, stride, sw, sh, f, &mut self.img)
+            }
+        };
         let fp = fingerprint(&self.img);
         if self.last == Some((*req, fp)) {
             return None;
@@ -350,7 +445,7 @@ impl Capture {
         self.last = Some((*req, fp));
         let r = ((req.radius_px / f as f32 * 0.55).round() as usize).clamp(1, 24);
         blur(&mut self.img, &mut self.tmp, w, h, r);
-        Some(Output { area: scr, w, h, rgba: finish(&self.img, w, req.glass, req.light_text) })
+        Some(Output { area: scr, w, h, pixels: finish(&self.img, w, req.glass, req.light_text) })
     }
 }
 
@@ -363,62 +458,66 @@ mod tests {
         let (w, h) = (40, 16);
         let mut tmp = Vec::new();
         for r in [1, 4, 24] {
-            let mut flat = [90u16 * 64, 140 * 64, 255 * 64].repeat(w * h);
+            let mut flat = vec![[90.0, 140.0, 255.0, 0.0]; w * h];
             blur(&mut flat, &mut tmp, w, h, r);
-            let out = finish(&flat, w, false, true);
-            for p in out.chunks_exact(4) {
-                assert!(p[0].abs_diff(90) <= 1 && p[1].abs_diff(140) <= 1 && p[2] >= 254, "r{r}: {p:?}");
+            for p in finish(&flat, w, false, true) {
+                assert!(p.r().abs_diff(90) <= 1 && p.g().abs_diff(140) <= 1 && p.b() >= 254, "r{r}: {p:?}");
             }
         }
-        let mut edge: Vec<u16> = (0..w * h * 3).map(|i| if (i / 3) % w < w / 2 { 0 } else { 255 * 64 }).collect();
+        let mut edge: Vec<Px> = (0..w * h).map(|i| if i % w < w / 2 { [0.0; 4] } else { [255.0; 4] }).collect();
         blur(&mut edge, &mut tmp, w, h, 3);
-        let row: Vec<u16> = (0..w).map(|x| edge[(8 * w + x) * 3] / 64).collect();
-        assert!(row.windows(2).all(|p| p[0] <= p[1]), "monotonic ramp: {row:?}");
-        assert!(row[w / 2] > 100 && row[w / 2] < 170 && row[0] < 2 && row[w - 1] > 253);
+        let row: Vec<f32> = (0..w).map(|x| edge[8 * w + x][0]).collect();
+        assert!(row.windows(2).all(|p| p[0] <= p[1] + 0.01), "monotonic ramp: {row:?}");
+        assert!((row[w / 2 - 1] + row[w / 2] - 255.0).abs() < 0.5, "edge stays centred: {row:?}");
+        assert!(row[0] < 2.0 && row[w - 1] > 253.0);
     }
 
     #[test]
     fn downsample_swaps_channels() {
         let src = [10u8, 20, 30, 0].repeat(16);
-        let mut out = Vec::new();
-        assert_eq!(downsample(&src, 16, 4, 4, 2, &mut out), (2, 2));
-        assert_eq!(&out[..3], &[30 * 64, 20 * 64, 10 * 64]);
+        for (f, n) in [(1, 4), (2, 2)] {
+            let mut out = Vec::new();
+            assert_eq!(downsample(&src, 16, 4, 4, f, &mut out), (n, n));
+            assert_eq!(out.len(), n * n);
+            assert_eq!(out[0], [30.0, 20.0, 10.0, 0.0]);
+        }
     }
 
     #[test]
     fn glass_keeps_text_readable() {
-        let white = finish(&[255 * 64; 3], 1, true, true);
-        assert!(white[0] < 175, "white backdrop is dimmed for white text: {white:?}");
-        assert!(finish(&[0; 3], 1, true, false)[0] > 85, "black backdrop is lifted for dark text");
-        assert!(finish(&[40 * 64; 3], 1, true, true)[0] >= 38, "dark scenes stay as they are");
+        assert!(finish(&[[255.0; 4]], 1, true, true)[0].r() < 175, "white backdrop is dimmed for white text");
+        assert!(finish(&[[0.0; 4]], 1, true, false)[0].r() > 85, "black backdrop is lifted for dark text");
+        assert!(finish(&[[40.0; 4]], 1, true, true)[0].r() >= 38, "dark scenes stay as they are");
     }
 
     /// `cargo test --release --bin lyrics-overlay -- --ignored --nocapture blur_cost`
     #[test]
     #[ignore]
     fn blur_cost() {
-        for (name, area, radius_px) in [
-            ("bar", RectI { left: 600, top: 10, right: 1100, bottom: 80 }, 12.0),
-            ("bar + lyrics", RectI { left: 600, top: 10, right: 1300, bottom: 430 }, 12.0),
-            ("small radius", RectI { left: 600, top: 10, right: 1300, bottom: 430 }, 6.0),
-        ] {
+        for (name, gpu, shrink) in [("GDI", false, 4), ("GPU light", true, 8), ("GPU standard", true, 4), ("GPU fine", true, 2)] {
             let mut cap = Capture::default();
-            let req = Request { hwnd: 0, area, radius_px, glass: true, light_text: true };
+            let area = RectI { left: 600, top: 10, right: 1300, bottom: 430 };
+            let req = Request { hwnd: 0, area, radius_px: 12.0, glass: true, light_text: true, fps: 0, shrink };
+            if gpu {
+                cap.open_gpu(&req);
+                let Some(g) = &mut cap.gpu else {
+                    println!("{name}: not available here");
+                    continue;
+                };
+                g.next(500);
+                println!("{name}: frame {}", g.has_frame());
+            }
             cap.run(&req);
-            let (mut grab, mut all) = (Vec::new(), Vec::new());
+            let mut all = Vec::new();
             for _ in 0..40 {
                 cap.last = None;
                 let t = Instant::now();
                 cap.run(&req).unwrap();
                 all.push(t.elapsed().as_secs_f64() * 1e3);
-                let t = Instant::now();
-                cap.surface.as_mut().unwrap().grab(area).unwrap();
-                grab.push(t.elapsed().as_secs_f64() * 1e3);
                 thread::sleep(Duration::from_millis(15));
             }
             all.sort_by(f64::total_cmp);
-            grab.sort_by(f64::total_cmp);
-            println!("{name}: total {:.2} ms (p95 {:.2}), of which screen copy {:.2} ms", all[20], all[37], grab[20]);
+            println!("{name}: {:.2} ms per update (p95 {:.2})", all[20], all[37]);
         }
     }
 }

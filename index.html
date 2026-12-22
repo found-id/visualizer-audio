@@ -196,6 +196,29 @@
             </select>
           </div>
         </div>
+        <div class="setting-row" title="Seberapa sering gambar di balik kaca diperbarui. Makin tinggi makin mulus, tapi makin berat. Paling mulus kalau sama dengan refresh rate monitor atau setengahnya">
+          <div class="setting-head">
+            <label for="overlay-blur-fps-select">Kemulusan Blur</label>
+            <select id="overlay-blur-fps-select" class="select-input compact-select">
+              <option value="15">15 (Paling ringan)</option>
+              <option value="30">30</option>
+              <option value="60" selected>60</option>
+              <option value="72">72 (Pas untuk 144 Hz)</option>
+              <option value="120">120</option>
+              <option value="0">Ikuti monitor (Termulus)</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting-row" title="Ketelitian gambar sebelum diburamkan. Berpengaruh saat radius blur 9 px ke atas">
+          <div class="setting-head">
+            <label for="overlay-blur-quality-select">Kualitas Blur</label>
+            <select id="overlay-blur-quality-select" class="select-input compact-select">
+              <option value="light">Ringan</option>
+              <option value="standard" selected>Standar</option>
+              <option value="fine">Tinggi</option>
+            </select>
+          </div>
+        </div>
         <div class="setting-row">
           <div class="setting-head">
             <label for="overlay-width-slider">Lebar Bar Overlay (px)</label>

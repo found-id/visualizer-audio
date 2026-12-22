@@ -1248,6 +1248,8 @@
     showPrevNext: ['overlay-prevnext-toggle', true],
     clickThrough: ['overlay-clickthrough-toggle', false],
     maxFps: ['overlay-fps-select', 60],
+    blurFps: ['overlay-blur-fps-select', 60],
+    blurQuality: ['overlay-blur-quality-select', 'standard'],
   };
   const OVERLAY_DEFAULTS = Object.freeze(
     Object.fromEntries(Object.entries(OVERLAY_FIELDS).map(([key, [, def]]) => [key, def]))
